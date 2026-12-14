@@ -67,7 +67,25 @@ class ICLBlock(torch.nn.Module):
         *,
         cache: Cache | None = None,
         train_size: Tensor | None = None,
-    ) -> Tensor:  # [..., R or R_test, out_channels]
+        auxiliary_memory: Tensor | None = None,  # [B, N, D]
+        auxiliary_attention: ModuleList | None = None,
+        auxiliary_mask: Tensor | None = None,  # [B, N], True means masked
+        return_hidden_states: bool = False,
+    ) -> Tensor:  # [..., R or R_test, D or out_channels]
+        if auxiliary_memory is not None:
+            if cache is not None:
+                raise ValueError(
+                    "Auxiliary memory is not supported with the Kumo KV cache"
+                )
+            if auxiliary_attention is None:
+                raise ValueError(
+                    "auxiliary_attention is required with auxiliary_memory"
+                )
+            if len(auxiliary_attention) != len(self.layers):
+                raise ValueError(
+                    "Expected one auxiliary attention module per ICL layer"
+                )
+
         R_train = y.size(-1)
         context_mask = None
         if train_size is not None:
@@ -145,6 +163,11 @@ class ICLBlock(torch.nn.Module):
                 else:
                     x = result
                 del result
+                if auxiliary_memory is not None:
+                    assert auxiliary_attention is not None
+                    x = auxiliary_attention[i](
+                        x, auxiliary_memory, auxiliary_mask
+                    )
                 continue
 
             x_context, entry = layer(
@@ -182,7 +205,16 @@ class ICLBlock(torch.nn.Module):
             elif torch.is_grad_enabled():
                 x = torch.cat([x_context, x_query], -2)
 
-        return self.head(self.norm(x))
+            if auxiliary_memory is not None:
+                assert auxiliary_attention is not None
+                x = auxiliary_attention[i](
+                    x, auxiliary_memory, auxiliary_mask
+                )
+
+        x = self.norm(x)
+        if return_hidden_states:
+            return x
+        return self.head(x)
 
 
 def _clone(tensor: Tensor) -> Tensor:
