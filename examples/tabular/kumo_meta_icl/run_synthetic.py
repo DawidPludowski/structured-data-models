@@ -624,9 +624,12 @@ def _finalize_metrics(
         ),
         "pooled_ci95": pooled_ci,
         "rmse_by_support_distance": {
-            name: (to_float(accumulator["distance_sse"][name])
-                  / max(accumulator["distance_count"][name], 1)) ** 0.5
-            if accumulator["distance_count"][name]
+            name: (
+                to_float(accumulator["distance_sse"][name])
+                / to_float(accumulator["distance_count"][name])
+            )
+            ** 0.5
+            if to_float(accumulator["distance_count"][name]) > 0
             else None
             for name, _, _ in DISTANCE_BANDS
         },
@@ -1324,7 +1327,8 @@ def main() -> None:
         )
         evaluation_seconds = time.perf_counter() - start_eval
         print(
-            f"after[{regime}] metrics: {json.dumps(metrics_after, sort_keys=True)}",
+            f"after[{regime}] metrics: "
+            f"{json.dumps(_json_safe(metrics_after), sort_keys=True)}",
             flush=True,
         )
         experiments[regime] = {
