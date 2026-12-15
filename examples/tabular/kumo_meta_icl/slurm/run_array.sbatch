@@ -2,7 +2,8 @@
 #SBATCH --job-name=kumo-meta-icl
 #SBATCH --output=logs/%x-%A_%a.out
 #SBATCH --error=logs/%x-%A_%a.err
-#SBATCH --array=0-9%2
+# One task per seed; each task trains both paired regimes.
+#SBATCH --array=0-4%2
 #SBATCH --time=06:00:00
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=4
@@ -26,22 +27,15 @@ BOOTSTRAP_REPLICATES="${BOOTSTRAP_REPLICATES:-1000}"
 MODEL_SIZE="${MODEL_SIZE:-small}"
 
 TASK_ID="${SLURM_ARRAY_TASK_ID:?This script must be submitted as a Slurm array.}"
-TOTAL_TASKS=$((2 * NUM_SEEDS))
-if (( TASK_ID >= TOTAL_TASKS )); then
-    echo "Array task ${TASK_ID} is outside 0..$((TOTAL_TASKS - 1)); check NUM_SEEDS and --array." >&2
+if (( TASK_ID >= NUM_SEEDS )); then
+    echo "Array task ${TASK_ID} is outside 0..$((NUM_SEEDS - 1)); check NUM_SEEDS and --array." >&2
     exit 2
 fi
 
-if (( TASK_ID < NUM_SEEDS )); then
-    REGIME="matched_only"
-    SEED="${TASK_ID}"
-else
-    REGIME="mixed"
-    SEED=$((TASK_ID - NUM_SEEDS))
-fi
+SEED="${TASK_ID}"
 
 mkdir -p "${OUTPUT_ROOT}"
-OUTPUT_PATH="${OUTPUT_ROOT}/${REGIME}_seed_${SEED}.pt"
+OUTPUT_PATH="${OUTPUT_ROOT}/seed_${SEED}.pt"
 
 export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}"
 export MKL_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}"
@@ -59,5 +53,5 @@ uv run python examples/tabular/kumo_meta_icl/run_synthetic.py \
     --eval-episodes "${EVAL_EPISODES}" \
     --token-audit-episodes "${TOKEN_AUDIT_EPISODES}" \
     --bootstrap-replicates "${BOOTSTRAP_REPLICATES}" \
-    --regimes "${REGIME}" \
+    --regimes matched_only mixed \
     --output "${OUTPUT_PATH}"
