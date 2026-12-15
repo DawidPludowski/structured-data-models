@@ -101,7 +101,7 @@ Defaults are 600 optimizer steps, batch size 4, 6 auxiliary datasets of 48 rows,
 
 ## Slurm array
 
-`slurm/run_array.sbatch` runs five seeds for each arm (10 array tasks total): tasks 0–4 are `matched_only` with seeds 0–4; tasks 5–9 are `mixed` with the same seeds 0–4. Each job writes a separate `.pt` and `.json` file.
+`slurm/run_array.sbatch` runs five seeds (5 array tasks total). Each task runs both `matched_only` and `mixed` sequentially in one process and writes one `.pt` and one `.json` file per seed. This avoids loading Kumo and rebuilding/running the shared pre-training evaluation twice for the same seed. The two arms still reset to the same adapter initialization and use the same paired training/evaluation data.
 
 Before submission, adjust GPU, memory, wall-time, and concurrency directives to the cluster's policies. The example uses `--gres=gpu:1`; some clusters require `--gpus=1` instead. Create the log directory before calling `sbatch` because Slurm opens output files before executing the script:
 
@@ -111,7 +111,7 @@ sbatch --export=ALL,NUM_SEEDS=5,OUTPUT_ROOT=runs/kumo_meta_icl \
   examples/tabular/kumo_meta_icl/slurm/run_array.sbatch
 ```
 
-If `NUM_SEEDS` changes, update the `#SBATCH --array` range to `0..(2*NUM_SEEDS-1)` as well. The `%2` suffix limits concurrency to two jobs; change it to suit available GPUs and your cluster's array limit.
+If `NUM_SEEDS` changes, update the `#SBATCH --array` range to `0..(NUM_SEEDS-1)` as well. The `%2` suffix limits concurrency to two jobs; change it to suit available GPUs and your cluster's array limit.
 
 ## Validation status
 
