@@ -3,11 +3,13 @@
 #SBATCH --output=logs/%x-%A_%a.out
 #SBATCH --error=logs/%x-%A_%a.err
 # One task per seed; each task trains both paired regimes.
-#SBATCH --array=0-4%2
+#SBATCH --array=0-4%3
 #SBATCH --time=06:00:00
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=24G
+#SBATCH --partition=short,hopper-2
+#SBATCH --account=mi2lab-normal
 
 set -euo pipefail
 
