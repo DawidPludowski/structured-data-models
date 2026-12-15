@@ -233,3 +233,8 @@ time_bench_out/
 
 # Checkpoint files
 *.pt
+
+
+logs/
+runs/
+*.ipynb

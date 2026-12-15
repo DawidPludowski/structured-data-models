@@ -3,7 +3,7 @@
 #SBATCH --output=logs/%x-%A_%a.out
 #SBATCH --error=logs/%x-%A_%a.err
 # One task per seed; each task trains both paired regimes.
-#SBATCH --array=0-4%3
+#SBATCH --array=0-4%5
 #SBATCH --time=06:00:00
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=4

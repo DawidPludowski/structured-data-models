@@ -56,6 +56,8 @@ dependencies = [
     "safetensors",
     "jinja2",
     "typing_extensions",
+    "ipykernel>=7.4.0",
+    "pandas>=3.0.6",
 ]
 
 [project.urls]
