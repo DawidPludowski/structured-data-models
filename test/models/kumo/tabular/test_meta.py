@@ -1,111 +1,176 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
-
+import pytest
 import torch
+from torch import Tensor, nn
 
-from sdm.models.kumo.tabular.meta import KumoMetaTabular
-from sdm.models.kumo.tabular.model import _KumoTabular
+from sdm.models.kumo.tabular.meta import (
+    TARGET_CONDITIONED_VARIANTS,
+    DatasetTokenDecoder,
+    KumoMetaTabular,
+)
 
 
-def _backbone() -> _KumoTabular:
-    return _KumoTabular(
-        num_classes=0,
-        num_quantiles=5,
-        cell_channels=8,
-        num_embedding_layers=1,
-        num_embedding_heads=2,
-        num_inducing_points=4,
-        group_size=2,
-        num_frequencies=4,
-        num_readout_tokens=2,
-        icl_channels=16,
-        num_icl_layers=2,
-        num_icl_heads=4,
+@pytest.mark.parametrize(
+    ("variant", "tokens_per_dataset"),
+    [
+        ("legacy", 1),
+        ("single", 1),
+        ("support", 1),
+        ("two_query", 2),
+        ("dual", 2),
+        ("target", 1),
+        ("target_dual", 2),
+    ],
+)
+def test_dataset_token_decoder_shapes_and_gradients(
+    variant: str, tokens_per_dataset: int
+) -> None:
+    decoder = DatasetTokenDecoder(16, 4, variant=variant)
+    row_states = torch.randn(2, 3, 7, 16, requires_grad=True)
+    row_lengths = torch.tensor([[7, 6, 5], [7, 6, 5]])
+    support_lengths = torch.tensor([[4, 3, 2], [4, 3, 2]])
+    target_context = (
+        torch.randn(2, 16)
+        if variant in TARGET_CONDITIONED_VARIANTS
+        else None
     )
 
+    tokens = decoder(
+        row_states,
+        row_lengths,
+        support_lengths,
+        target_context,
+    )
 
-def test_zero_gates_preserve_backbone_predictions() -> None:
-    backbone = _backbone().eval()
+    assert tokens.shape == (2, 3 * tokens_per_dataset, 16)
+    assert torch.isfinite(tokens).all()
+    tokens.square().mean().backward()
+    assert row_states.grad is not None
+    assert torch.isfinite(row_states.grad).all()
+
+
+def test_decoder_ignores_padded_rows() -> None:
+    decoder = DatasetTokenDecoder(16, 4, variant="dual")
+    row_states = torch.randn(2, 3, 7, 16)
+    row_lengths = torch.tensor([[7, 6, 5], [7, 6, 5]])
+    support_lengths = torch.tensor([[4, 3, 2], [4, 3, 2]])
+    changed = row_states.clone()
+    for batch_index in range(2):
+        for dataset_index in range(3):
+            valid_rows = row_lengths[batch_index, dataset_index]
+            changed[batch_index, dataset_index, valid_rows:] = 1e4
+
+    original_tokens = decoder(row_states, row_lengths, support_lengths)
+    changed_tokens = decoder(changed, row_lengths, support_lengths)
+    torch.testing.assert_close(original_tokens, changed_tokens)
+
+
+def test_target_conditioned_decoder_requires_target_context() -> None:
+    decoder = DatasetTokenDecoder(16, 4, variant="target")
+    with pytest.raises(AssertionError):
+        decoder(
+            torch.randn(2, 3, 7, 16),
+            torch.full((2, 3), 7),
+            torch.full((2, 3), 4),
+        )
+
+
+class _DummyRowEmbedding(nn.Module):
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        self.projection = nn.Linear(1, channels)
+
+    def forward(
+        self,
+        x: Tensor,
+        y: Tensor,
+        categorical_mask: Tensor,
+        *,
+        num_columns: Tensor | None = None,
+        train_size: Tensor | None = None,
+    ) -> Tensor:
+        states = self.projection(x.mean(dim=-1, keepdim=True))
+        if y.numel():
+            states[:, : y.size(-1)] += y.unsqueeze(-1)
+        return states
+
+
+class _DummyICLBlock(nn.Module):
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        self.layers = nn.ModuleList([nn.Identity(), nn.Identity()])
+        self.head = nn.Sequential(
+            nn.Linear(channels, channels), nn.Linear(channels, 3)
+        )
+
+    def forward(
+        self,
+        x: Tensor,
+        y: Tensor,
+        *,
+        train_size: Tensor | None = None,
+        return_hidden_states: bool = False,
+        **kwargs: object,
+    ) -> Tensor:
+        if return_hidden_states:
+            return x
+        return self.head(x)
+
+
+class _DummyBackbone(nn.Module):
+    def __init__(self, channels: int = 16) -> None:
+        super().__init__()
+        self.row_embedding = _DummyRowEmbedding(channels)
+        self.row_project = nn.Identity()
+        self.icl_block = _DummyICLBlock(channels)
+
+
+def test_target_context_and_auxiliary_encoding() -> None:
     model = KumoMetaTabular(
-        backbone,
+        backbone=_DummyBackbone(),
         num_heads=4,
-        freeze_backbone=True,
-    ).eval()
-    x = torch.randn(2, 7, 4)
-    y = torch.randn(2, 3)
-    categorical_mask = torch.zeros(2, 4, dtype=torch.bool)
-    auxiliary_memory = torch.randn(2, 3, 16)
-
-    expected = backbone(x=x, y=y, categorical_mask=categorical_mask)
-    actual = model(
-        x=x,
-        y=y,
-        categorical_mask=categorical_mask,
-        auxiliary_memory=auxiliary_memory,
+        decoder_variant="target_dual",
+    )
+    x_target_support = torch.randn(2, 4, 3)
+    y_target_support = torch.randn(2, 4)
+    target_mask = torch.zeros(2, 3, dtype=torch.bool)
+    target_context = model.encode_target_support(
+        x_target_support, y_target_support, target_mask
     )
 
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-
-
-def test_encode_auxiliary_keeps_one_token_per_dataset() -> None:
-    model = KumoMetaTabular(
-        _backbone(),
-        num_heads=4,
-        freeze_backbone=True,
-    )
-    x_aux = torch.randn(2, 3, 7, 4)
-    y_aux = torch.randn(2, 3, 7)
-    categorical_mask_aux = torch.zeros(2, 3, 4, dtype=torch.bool)
-    row_lengths = torch.tensor([[7, 5, 6], [4, 7, 5]])
-
+    x_aux = torch.randn(2, 3, 8, 3)
+    y_aux_support = torch.randn(2, 3, 4)
+    aux_mask = torch.zeros(2, 3, 3, dtype=torch.bool)
     memory = model.encode_auxiliary(
-        x_aux=x_aux,
-        y_aux=y_aux,
-        categorical_mask_aux=categorical_mask_aux,
-        row_lengths=row_lengths,
+        x_aux,
+        y_aux_support,
+        aux_mask,
+        row_lengths=torch.full((2, 3), 8),
+        support_lengths=torch.full((2, 3), 4),
+        target_context=target_context,
     )
 
-    assert memory.shape == (2, 3, 16)
-    assert memory.isfinite().all()
+    assert memory.shape == (2, 6, 16)
+    assert torch.isfinite(memory).all()
+    memory.square().mean().backward()
+    assert model.target_context_pooler.query.grad is not None
 
 
-def test_gradients_reach_new_modules_but_not_frozen_backbone() -> None:
-    backbone = _backbone()
-    model = KumoMetaTabular(
-        backbone,
-        num_heads=4,
-        freeze_backbone=True,
+def test_shared_adapter_modules_start_from_paired_initialization() -> None:
+    backbone = _DummyBackbone()
+    torch.manual_seed(1234)
+    single = KumoMetaTabular(
+        backbone=backbone, num_heads=4, decoder_variant="single"
     )
-    x_aux = torch.randn(2, 2, 6, 4)
-    y_aux = torch.randn(2, 2, 6)
-    categorical_mask_aux = torch.zeros(2, 2, 4, dtype=torch.bool)
-    memory = model.encode_auxiliary(
-        x_aux=x_aux,
-        y_aux=y_aux,
-        categorical_mask_aux=categorical_mask_aux,
+    torch.manual_seed(1234)
+    target_dual = KumoMetaTabular(
+        backbone=backbone, num_heads=4, decoder_variant="target_dual"
     )
 
-    # Nonzero gates allow gradients to reach cross-attention parameters.
-    with torch.no_grad():
-        for layer in model.auxiliary_attention:
-            layer.gate.fill_(0.2)
-
-    x_target = torch.randn(2, 7, 4)
-    y_target = torch.randn(2, 3)
-    target_mask = torch.zeros(2, 4, dtype=torch.bool)
-    prediction = model(
-        x=x_target,
-        y=y_target,
-        categorical_mask=target_mask,
-        auxiliary_memory=memory,
-    )
-    prediction.square().mean().backward()
-
-    assert model.dataset_decoder.query.grad is not None
-    assert (
-        model.auxiliary_attention[0].attention.in_proj_weight.grad is not None
-    )
-    assert all(parameter.grad is None for parameter in backbone.parameters())
-    assert all(
-        not parameter.requires_grad for parameter in backbone.parameters()
-    )
+    for key, value in single.auxiliary_attention.state_dict().items():
+        torch.testing.assert_close(
+            value, target_dual.auxiliary_attention.state_dict()[key]
+        )
+    for key, value in single.target_context_pooler.state_dict().items():
+        torch.testing.assert_close(
+            value, target_dual.target_context_pooler.state_dict()[key]
+        )

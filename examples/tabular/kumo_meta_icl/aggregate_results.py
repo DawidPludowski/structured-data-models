@@ -50,22 +50,58 @@ def summarize(values: list[float], *, seed: int) -> dict[str, Any]:
 
 
 def collect_runs(paths: list[Path]) -> dict[str, dict[int, dict[str, Any]]]:
+    """Collect seed results by decoder variant and training regime."""
     runs: dict[str, dict[int, dict[str, Any]]] = {}
     for path in paths:
         payload = json.loads(path.read_text())
         seed = int(payload["seed"])
-        for regime, result in payload.get("experiments", {}).items():
-            if regime not in runs:
-                runs[regime] = {}
-            if seed in runs[regime]:
-                raise ValueError(f"Duplicate {regime} result for seed {seed}: {path}")
-            runs[regime][seed] = {
-                "path": str(path),
-                "metrics_after": result["metrics_after"],
-                "metrics_before": payload["metrics_before"],
-                "token_geometry_before": payload.get("token_geometry_before", {}),
-                "token_geometry_after": result.get("token_geometry_after", {}),
+        decoder_experiments = payload.get("decoder_experiments")
+        if decoder_experiments is None:
+            # Backward compatibility with files produced before decoder sweeps.
+            decoder_experiments = {
+                payload.get("config", {}).get("decoder_variant", "legacy"):
+                    payload.get("experiments", {})
             }
+            metrics_before_by_variant = {
+                next(iter(decoder_experiments)): payload["metrics_before"]
+            }
+            geometry_before_by_variant = {
+                next(iter(decoder_experiments)): payload.get(
+                    "token_geometry_before", {}
+                )
+            }
+        else:
+            metrics_before_by_variant = payload.get(
+                "metrics_before_by_decoder_variant", {}
+            )
+            geometry_before_by_variant = payload.get(
+                "token_geometry_before_by_decoder_variant", {}
+            )
+
+        for decoder_variant, regime_results in decoder_experiments.items():
+            for regime, result in regime_results.items():
+                run_key = f"{decoder_variant}::{regime}"
+                if run_key not in runs:
+                    runs[run_key] = {}
+                if seed in runs[run_key]:
+                    raise ValueError(
+                        f"Duplicate {run_key} result for seed {seed}: {path}"
+                    )
+                runs[run_key][seed] = {
+                    "path": str(path),
+                    "decoder_variant": decoder_variant,
+                    "regime": regime,
+                    "metrics_after": result["metrics_after"],
+                    "metrics_before": metrics_before_by_variant[
+                        decoder_variant
+                    ],
+                    "token_geometry_before": geometry_before_by_variant.get(
+                        decoder_variant, {}
+                    ),
+                    "token_geometry_after": result.get(
+                        "token_geometry_after", {}
+                    ),
+                }
     return runs
 
 
@@ -115,8 +151,8 @@ def main() -> None:
     rows: list[dict[str, Any]] = []
     summary: dict[str, Any] = {
         "source_files": [str(path) for path in paths],
-        "seeds_by_regime": {
-            regime: sorted(regime_runs) for regime, regime_runs in runs.items()
+        "seeds_by_decoder_and_regime": {
+            run_key: sorted(run_seeds) for run_key, run_seeds in runs.items()
         },
         "before_by_regime": {},
         "after_by_regime": {},
@@ -355,62 +391,81 @@ def main() -> None:
                     )
                     metric_seed += 1
 
-    if "matched_only" in runs and "mixed" in runs:
-        shared_seeds = sorted(set(runs["matched_only"]) & set(runs["mixed"]))
-        summary["paired_regime_differences"]["mixed_minus_matched_only"] = {}
-        for family in sorted(
-            set.intersection(
-                *(set(run["metrics_after"]) for run in runs["matched_only"].values()),
-                *(set(run["metrics_after"]) for run in runs["mixed"].values()),
-            )
-        ):
-            summary["paired_regime_differences"]["mixed_minus_matched_only"][family] = {}
-            if not shared_seeds:
-                continue
-            for condition in sorted(
-                set.intersection(
-                    *(
-                        set(runs[regime][seed]["metrics_after"][family])
-                        for regime in ("matched_only", "mixed")
-                        for seed in shared_seeds
-                    )
+    decoder_variants = sorted(
+        {run_key.split("::", maxsplit=1)[0] for run_key in runs}
+    )
+    for decoder_variant in decoder_variants:
+        matched_key = f"{decoder_variant}::matched_only"
+        mixed_key = f"{decoder_variant}::mixed"
+        if matched_key not in runs or mixed_key not in runs:
+            continue
+        matched_runs = runs[matched_key]
+        mixed_runs = runs[mixed_key]
+        shared_seeds = sorted(set(matched_runs) & set(mixed_runs))
+        summary["paired_regime_differences"][decoder_variant] = {
+            "mixed_minus_matched_only": {}
+        }
+        if not shared_seeds:
+            continue
+
+        common_families = set.intersection(
+            *(
+                set(matched_runs[seed]["metrics_after"])
+                for seed in shared_seeds
+            ),
+            *(set(mixed_runs[seed]["metrics_after"]) for seed in shared_seeds),
+        )
+        for family in sorted(common_families):
+            summary["paired_regime_differences"][decoder_variant][
+                "mixed_minus_matched_only"
+            ][family] = {}
+            common_conditions = set.intersection(
+                *(
+                    set(runs[key][seed]["metrics_after"][family])
+                    for key in (matched_key, mixed_key)
+                    for seed in shared_seeds
                 )
-            ):
+            )
+            for condition in sorted(common_conditions):
                 flattened = {
-                    regime: {
+                    run_key: {
                         seed: flatten_numeric(
-                            runs[regime][seed]["metrics_after"][family][condition]
+                            runs[run_key][seed]["metrics_after"][family][
+                                condition
+                            ]
                         )
                         for seed in shared_seeds
                     }
-                    for regime in ("matched_only", "mixed")
+                    for run_key in (matched_key, mixed_key)
                 }
                 common_metrics = set.intersection(
                     *(
-                        set(flattened[regime][seed])
-                        for regime in ("matched_only", "mixed")
+                        set(flattened[run_key][seed])
+                        for run_key in (matched_key, mixed_key)
                         for seed in shared_seeds
                     )
                 )
                 differences_by_metric = {
                     metric: [
-                        flattened["mixed"][seed][metric]
-                        - flattened["matched_only"][seed][metric]
+                        flattened[mixed_key][seed][metric]
+                        - flattened[matched_key][seed][metric]
                         for seed in shared_seeds
                     ]
                     for metric in sorted(common_metrics)
                 }
                 metric_results = {}
                 for metric, differences in differences_by_metric.items():
-                    metric_results[metric] = summarize(differences, seed=metric_seed)
+                    metric_results[metric] = summarize(
+                        differences, seed=metric_seed
+                    )
                     metric_seed += 1
-                summary["paired_regime_differences"]["mixed_minus_matched_only"][
-                    family
-                ][condition] = metric_results
+                summary["paired_regime_differences"][decoder_variant][
+                    "mixed_minus_matched_only"
+                ][family][condition] = metric_results
                 add_summary_rows(
                     rows,
                     group="paired_regime_differences",
-                    regime="mixed_minus_matched_only",
+                    regime=f"{decoder_variant}::mixed_minus_matched_only",
                     family=family,
                     condition=condition,
                     metric_values=differences_by_metric,

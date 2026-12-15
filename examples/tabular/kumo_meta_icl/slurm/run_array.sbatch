@@ -1,43 +1,49 @@
 #!/usr/bin/env bash
-#SBATCH --job-name=kumo-meta-icl
+#SBATCH --job-name=kumo-meta-decoder
 #SBATCH --output=logs/%x-%A_%a.out
 #SBATCH --error=logs/%x-%A_%a.err
-# One task per seed; each task trains both paired regimes.
-#SBATCH --array=0-4%5
+#SBATCH --array=0-34%2
 #SBATCH --time=06:00:00
 #SBATCH --gres=gpu:1
-#SBATCH --cpus-per-task=4
-#SBATCH --mem=24G
 #SBATCH --partition=short,hopper-2
 #SBATCH --account=mi2lab-normal
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=24G
 
 set -euo pipefail
 
 cd "${SLURM_SUBMIT_DIR:-$PWD}"
 
-NUM_SEEDS="${NUM_SEEDS:-5}"
-OUTPUT_ROOT="${OUTPUT_ROOT:-runs/kumo_meta_icl}"
-STEPS="${STEPS:-600}"
-EVAL_EPISODES="${EVAL_EPISODES:-128}"
-TOKEN_AUDIT_EPISODES="${TOKEN_AUDIT_EPISODES:-16}"
-BATCH_SIZE="${BATCH_SIZE:-4}"
-AUXILIARY_DATASETS="${AUXILIARY_DATASETS:-6}"
-AUXILIARY_ROWS="${AUXILIARY_ROWS:-48}"
-TARGET_SUPPORT="${TARGET_SUPPORT:-6}"
-TARGET_QUERY="${TARGET_QUERY:-64}"
-BOOTSTRAP_REPLICATES="${BOOTSTRAP_REPLICATES:-1000}"
-MODEL_SIZE="${MODEL_SIZE:-small}"
+# Keep experiment settings here so submission does not depend on sbatch --export.
+NUM_SEEDS=5
+OUTPUT_ROOT="runs/kumo_meta_icl_decoder_sweep"
+STEPS=600
+EVAL_EPISODES=128
+TOKEN_AUDIT_EPISODES=16
+BATCH_SIZE=4
+AUXILIARY_DATASETS=6
+AUXILIARY_ROWS=48
+AUXILIARY_SUPPORT_ROWS=24
+TARGET_SUPPORT=6
+TARGET_QUERY=64
+BOOTSTRAP_REPLICATES=1000
+MODEL_SIZE=small
+DECODER_VARIANTS=(legacy single support two_query dual target target_dual)
 
 TASK_ID="${SLURM_ARRAY_TASK_ID:?This script must be submitted as a Slurm array.}"
-if (( TASK_ID >= NUM_SEEDS )); then
-    echo "Array task ${TASK_ID} is outside 0..$((NUM_SEEDS - 1)); check NUM_SEEDS and --array." >&2
+NUM_VARIANTS="${#DECODER_VARIANTS[@]}"
+TOTAL_TASKS=$((NUM_SEEDS * NUM_VARIANTS))
+if (( TASK_ID >= TOTAL_TASKS )); then
+    echo "Array task ${TASK_ID} is outside 0..$((TOTAL_TASKS - 1)); check --array." >&2
     exit 2
 fi
 
-SEED="${TASK_ID}"
+SEED=$((TASK_ID / NUM_VARIANTS))
+VARIANT_INDEX=$((TASK_ID % NUM_VARIANTS))
+DECODER_VARIANT="${DECODER_VARIANTS[VARIANT_INDEX]}"
 
-mkdir -p "${OUTPUT_ROOT}"
-OUTPUT_PATH="${OUTPUT_ROOT}/seed_${SEED}.pt"
+mkdir -p "${OUTPUT_ROOT}/${DECODER_VARIANT}"
+OUTPUT_PATH="${OUTPUT_ROOT}/${DECODER_VARIANT}/seed_${SEED}.pt"
 
 export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}"
 export MKL_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}"
@@ -50,10 +56,12 @@ uv run python examples/tabular/kumo_meta_icl/run_synthetic.py \
     --batch-size "${BATCH_SIZE}" \
     --auxiliary-datasets "${AUXILIARY_DATASETS}" \
     --auxiliary-rows "${AUXILIARY_ROWS}" \
+    --auxiliary-support-rows "${AUXILIARY_SUPPORT_ROWS}" \
     --target-support "${TARGET_SUPPORT}" \
     --target-query "${TARGET_QUERY}" \
     --eval-episodes "${EVAL_EPISODES}" \
     --token-audit-episodes "${TOKEN_AUDIT_EPISODES}" \
     --bootstrap-replicates "${BOOTSTRAP_REPLICATES}" \
+    --decoder-variants "${DECODER_VARIANT}" \
     --regimes matched_only mixed \
     --output "${OUTPUT_PATH}"

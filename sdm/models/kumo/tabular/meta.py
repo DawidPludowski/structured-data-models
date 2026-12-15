@@ -10,18 +10,21 @@ from typing import Literal
 import torch
 from torch import Tensor, nn
 
+DecoderVariant = Literal[
+    "legacy",
+    "single",
+    "support",
+    "two_query",
+    "dual",
+    "target",
+    "target_dual",
+]
 
-class DatasetTokenDecoder(nn.Module):
-    """Compress each auxiliary dataset into one learned-query token.
+TARGET_CONDITIONED_VARIANTS = frozenset({"target", "target_dual"})
 
-    Args:
-        channels: Width of the Kumo row representations.
-        num_heads: Number of attention heads used by the pooling attention.
-        expansion: Hidden-layer expansion factor in the feed-forward block.
 
-    Input row representations have shape ``[B, N, R, D]``. The output has
-    shape ``[B, N, D]``; the dataset dimension is deliberately retained.
-    """
+class SetAttentionPooler(nn.Module):
+    """Pool a set of row representations into one token using attention."""
 
     def __init__(
         self,
@@ -52,35 +55,216 @@ class DatasetTokenDecoder(nn.Module):
 
     def forward(
         self,
+        row_states: Tensor,  # [B, R, D]
+        padding_mask: Tensor | None = None,  # [B, R], True means masked
+        query: Tensor | None = None,  # [B, D] or [B, 1, D]
+    ) -> Tensor:  # [B, D]
+        batch_size = row_states.size(0)
+        if query is None:
+            query = self.query.expand(batch_size, -1, -1)
+        elif query.ndim == 2:
+            query = query.unsqueeze(1)
+
+        attended, _ = self.attention(
+            query=query,
+            key=row_states,
+            value=row_states,
+            key_padding_mask=padding_mask,
+            need_weights=False,
+        )
+        token = self.norm1(query + attended)
+        token = self.norm2(token + self.feed_forward(token))
+        return token.squeeze(1)
+
+
+class DatasetTokenDecoder(nn.Module):
+    """Compress each auxiliary dataset into one or two learned memory tokens.
+
+    All variants receive row representations produced by Kumo's ICL block.
+    Auxiliary support labels are visible to that block; auxiliary query labels
+    are not. The variants differ only in which row states are pooled and in
+    whether the pooling query is learned or conditioned on target support.
+
+    ``legacy`` reproduces the original setup: every auxiliary row is labelled
+    and one learned query pools all rows. ``single`` pools all support and
+    unlabelled-query row states into one token. ``support`` pools support rows
+    only. ``two_query`` emits two independent learned tokens over all rows as
+    a token-count control. ``dual`` emits separate support and query tokens.
+    ``target`` uses a target-support summary as the pooling query over all rows.
+    ``target_dual`` uses that summary to pool support and query rows
+    separately.
+
+    Args:
+        channels: Width of the Kumo row representations.
+        num_heads: Number of attention heads used by the pooling attention.
+        variant: Decoder architecture to use.
+        expansion: Hidden-layer expansion factor in each feed-forward block.
+    """
+
+    TOKEN_TYPES: dict[str, tuple[str, ...]] = {
+        "legacy": ("all",),
+        "single": ("all",),
+        "support": ("support",),
+        "two_query": ("global_1", "global_2"),
+        "dual": ("support", "query"),
+        "target": ("target_conditioned",),
+        "target_dual": ("target_support", "target_query"),
+    }
+
+    def __init__(
+        self,
+        channels: int,
+        num_heads: int,
+        variant: DecoderVariant = "single",
+        expansion: int = 4,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> None:
+        super().__init__()
+        self.variant = variant
+        factory_kwargs = {"device": device, "dtype": dtype}
+        self.all_pooler: SetAttentionPooler | None = None
+        self.all_pooler_second: SetAttentionPooler | None = None
+        self.support_pooler: SetAttentionPooler | None = None
+        self.query_pooler: SetAttentionPooler | None = None
+        self.target_pooler: SetAttentionPooler | None = None
+        self.target_support_pooler: SetAttentionPooler | None = None
+        self.target_query_pooler: SetAttentionPooler | None = None
+
+        if variant in ("legacy", "single", "two_query"):
+            self.all_pooler = SetAttentionPooler(
+                channels, num_heads, expansion, **factory_kwargs
+            )
+            if variant == "two_query":
+                self.all_pooler_second = SetAttentionPooler(
+                    channels, num_heads, expansion, **factory_kwargs
+                )
+        elif variant == "support":
+            self.support_pooler = SetAttentionPooler(
+                channels, num_heads, expansion, **factory_kwargs
+            )
+        elif variant == "dual":
+            self.support_pooler = SetAttentionPooler(
+                channels, num_heads, expansion, **factory_kwargs
+            )
+            self.query_pooler = SetAttentionPooler(
+                channels, num_heads, expansion, **factory_kwargs
+            )
+        elif variant == "target":
+            self.target_pooler = SetAttentionPooler(
+                channels, num_heads, expansion, **factory_kwargs
+            )
+            self.target_pooler.query.requires_grad_(False)
+        elif variant == "target_dual":
+            self.target_support_pooler = SetAttentionPooler(
+                channels, num_heads, expansion, **factory_kwargs
+            )
+            self.target_query_pooler = SetAttentionPooler(
+                channels, num_heads, expansion, **factory_kwargs
+            )
+            self.target_support_pooler.query.requires_grad_(False)
+            self.target_query_pooler.query.requires_grad_(False)
+            self.target_support_bias = nn.Parameter(
+                torch.zeros(1, 1, channels, **factory_kwargs)
+            )
+            self.target_query_bias = nn.Parameter(
+                torch.zeros(1, 1, channels, **factory_kwargs)
+            )
+
+    @property
+    def token_type_names(self) -> tuple[str, ...]:
+        return self.TOKEN_TYPES[self.variant]
+
+    @property
+    def requires_target_context(self) -> bool:
+        return self.variant in TARGET_CONDITIONED_VARIANTS
+
+    def forward(
+        self,
         row_states: Tensor,  # [B, N, R, D]
-        row_padding_mask: Tensor | None = None,  # [B, N, R]
-    ) -> Tensor:  # [B, N, D]
-        """Return one attention-pooled token per dataset."""
+        row_lengths: Tensor,  # [B, N], valid rows per dataset
+        support_lengths: Tensor,  # [B, N], labelled rows per dataset
+        target_context: Tensor | None = None,  # [B, D]
+    ) -> Tensor:  # [B, N * tokens_per_dataset, D]
         batch_size, num_datasets, num_rows, channels = row_states.shape
         rows = row_states.reshape(
             batch_size * num_datasets,
             num_rows,
             channels,
         )
-        query = self.query.expand(batch_size * num_datasets, -1, -1)
-        padding_mask = (
-            None
-            if row_padding_mask is None
-            else row_padding_mask.reshape(
-                batch_size * num_datasets,
-                num_rows,
+        row_indices = torch.arange(
+            num_rows, device=row_states.device
+        )[None, None]
+        invalid = row_indices >= row_lengths[..., None]
+        support_mask = invalid | (row_indices >= support_lengths[..., None])
+        query_mask = invalid | (row_indices < support_lengths[..., None])
+        all_mask = invalid
+
+        def flatten_mask(mask: Tensor) -> Tensor:
+            return mask.reshape(batch_size * num_datasets, num_rows)
+
+        token_parts: list[Tensor]
+        if self.variant == "legacy" or self.variant == "single":
+            assert self.all_pooler is not None
+            token_parts = [self.all_pooler(rows, flatten_mask(all_mask))]
+        elif self.variant == "two_query":
+            assert self.all_pooler is not None
+            assert self.all_pooler_second is not None
+            token_parts = [
+                self.all_pooler(rows, flatten_mask(all_mask)),
+                self.all_pooler_second(rows, flatten_mask(all_mask)),
+            ]
+        elif self.variant == "support":
+            assert self.support_pooler is not None
+            token_parts = [
+                self.support_pooler(rows, flatten_mask(support_mask))
+            ]
+        elif self.variant == "dual":
+            assert self.support_pooler is not None
+            assert self.query_pooler is not None
+            token_parts = [
+                self.support_pooler(rows, flatten_mask(support_mask)),
+                self.query_pooler(rows, flatten_mask(query_mask)),
+            ]
+        elif self.variant == "target":
+            assert target_context is not None
+            assert self.target_pooler is not None
+            query = target_context[:, None, :].expand(
+                -1, num_datasets, -1
+            ).reshape(batch_size * num_datasets, channels)
+            token_parts = [
+                self.target_pooler(rows, flatten_mask(all_mask), query)
+            ]
+        elif self.variant == "target_dual":
+            assert target_context is not None
+            assert self.target_support_pooler is not None
+            assert self.target_query_pooler is not None
+            assert self.target_support_bias is not None
+            assert self.target_query_bias is not None
+            target_query = target_context[:, None, :].expand(
+                -1, num_datasets, -1
+            ).reshape(batch_size * num_datasets, channels)
+            support_query = target_query + self.target_support_bias.reshape(
+                1, -1
             )
+            query_query = target_query + self.target_query_bias.reshape(1, -1)
+            token_parts = [
+                self.target_support_pooler(
+                    rows, flatten_mask(support_mask), support_query
+                ),
+                self.target_query_pooler(
+                    rows, flatten_mask(query_mask), query_query
+                ),
+            ]
+        else:
+            raise AssertionError(f"Unhandled decoder variant: {self.variant}")
+
+        tokens = torch.stack(token_parts, dim=2)
+        return tokens.reshape(
+            batch_size,
+            num_datasets * len(token_parts),
+            channels,
         )
-        attended, _ = self.attention(
-            query=query,
-            key=rows,
-            value=rows,
-            key_padding_mask=padding_mask,
-            need_weights=False,
-        )
-        token = self.norm1(query + attended)
-        token = self.norm2(token + self.feed_forward(token))
-        return token.squeeze(-2).reshape(batch_size, num_datasets, channels)
 
 
 class AuxiliaryCrossAttention(nn.Module):
@@ -112,7 +296,6 @@ class AuxiliaryCrossAttention(nn.Module):
         auxiliary_memory: Tensor,  # [B, N, D]
         auxiliary_mask: Tensor | None = None,  # [B, N], True means masked
     ) -> Tensor:  # [B, R, D]
-        """Attend from target rows to the auxiliary dataset tokens."""
         query = self.query_norm(target_states)
         memory = self.memory_norm(auxiliary_memory)
         attended, _ = self.attention(
@@ -128,25 +311,10 @@ class AuxiliaryCrossAttention(nn.Module):
 class KumoMetaTabular(nn.Module):
     """Kumo augmented with a learned memory of related auxiliary datasets.
 
-    ``backbone`` may be a :class:`KumoTabular` wrapper or its task-specific
-    tensor model (for example ``model.models["regression"]``). The wrapped
-    backbone is shared, not copied. The public tensor-level API intentionally
-    avoids changing Kumo's existing preprocessing, estimator, or KV-cache
-    interfaces during this first research iteration.
-
-    Target inputs follow Kumo's tensor API: ``x`` is ``[B, R, C]``, ``y`` is
-    ``[B, R_train]``, and ``categorical_mask`` is ``[B, C]``. Auxiliary inputs
-    are ``x_aux=[B, N, R_aux, C_aux]``, ``y_aux=[B, N, R_aux]``, and
-    ``categorical_mask_aux=[B, N, C_aux]``. Auxiliary datasets in a batch are
-    padded to common row and column dimensions; ``row_lengths`` and
-    ``num_columns`` carry their valid lengths.
-
-    Args:
-        backbone: A pretrained or randomly initialized Kumo Tabular model.
-        task: Task key when ``backbone`` is a multi-task ``KumoTabular``.
-            Omit it for a task-specific backbone or a single-task wrapper.
-        num_heads: Number of heads in the new attention modules.
-        freeze_backbone: Whether to freeze all original Kumo parameters.
+    Auxiliary datasets are represented as padded tensors. ``row_lengths``
+    identifies valid rows, while ``support_lengths`` identifies how many of
+    those rows have observed labels. Remaining valid rows are treated as
+    unlabelled auxiliary queries by Kumo's ICL encoder.
     """
 
     def __init__(
@@ -155,6 +323,7 @@ class KumoMetaTabular(nn.Module):
         task: Literal["classification", "regression"] | None = None,
         num_heads: int = 8,
         freeze_backbone: bool = True,
+        decoder_variant: DecoderVariant = "single",
     ) -> None:
         super().__init__()
         task_models = getattr(backbone, "models", None)
@@ -181,40 +350,78 @@ class KumoMetaTabular(nn.Module):
         }
         channels = self.backbone.icl_block.head[0].in_features
         num_layers = len(self.backbone.icl_block.layers)
-        self.dataset_decoder = DatasetTokenDecoder(
-            channels, num_heads, **factory_kwargs
-        )
+        self.decoder_variant = decoder_variant
+        # Initialize shared target-injection modules in the same order across
+        # variants so paired sweeps start from identical cross-attention
+        # weights.
         self.auxiliary_attention = nn.ModuleList(
             AuxiliaryCrossAttention(channels, num_heads, **factory_kwargs)
             for _ in range(num_layers)
+        )
+        self.target_context_pooler = SetAttentionPooler(
+            channels, num_heads, **factory_kwargs
+        )
+        if decoder_variant not in TARGET_CONDITIONED_VARIANTS:
+            self.target_context_pooler.requires_grad_(False)
+        self.dataset_decoder = DatasetTokenDecoder(
+            channels,
+            num_heads,
+            variant=decoder_variant,
+            **factory_kwargs,
         )
         self.freeze_backbone = freeze_backbone
         if freeze_backbone:
             for parameter in self.backbone.parameters():
                 parameter.requires_grad_(False)
 
+    @property
+    def requires_target_context(self) -> bool:
+        return self.dataset_decoder.requires_target_context
+
+    def encode_target_support(
+        self,
+        x_support: Tensor,  # [B, S, C]
+        y_support: Tensor,  # [B, S]
+        categorical_mask: Tensor,  # [B, C]
+        *,
+        num_columns: Tensor | None = None,  # [B]
+    ) -> Tensor:  # [B, D]
+        """Encode target support into a target-conditioned query vector."""
+        support_lengths = torch.full(
+            (x_support.size(0),),
+            y_support.size(-1),
+            dtype=torch.int32,
+            device=x_support.device,
+        )
+        row_states = self.backbone.row_embedding(
+            x=x_support,
+            y=y_support,
+            categorical_mask=categorical_mask,
+            num_columns=num_columns,
+            train_size=support_lengths,
+        )
+        row_states = self.backbone.row_project(row_states)
+        row_states = self.backbone.icl_block(
+            x=row_states,
+            y=y_support,
+            train_size=support_lengths,
+            return_hidden_states=True,
+        )
+        return self.target_context_pooler(row_states)
+
     def encode_auxiliary(
         self,
         x_aux: Tensor,  # [B, N, R, C]
-        y_aux: Tensor,  # [B, N, R], all auxiliary targets observed
+        y_aux: Tensor,  # [B, N, S_max], labelled support rows only
         categorical_mask_aux: Tensor,  # [B, N, C]
         *,
-        row_lengths: Tensor | None = None,  # [B, N]
+        row_lengths: Tensor | None = None,  # [B, N], valid total rows
+        support_lengths: Tensor | None = None,  # [B, N], labelled rows
         num_columns: Tensor | None = None,  # [B, N]
-    ) -> Tensor:  # [B, N, D]
-        """Encode each fully labeled auxiliary dataset into one token."""
+        target_context: Tensor | None = None,  # [B, D] for target modes
+    ) -> Tensor:  # [B, N * tokens_per_dataset, D]
+        """Encode auxiliary datasets and return their dataset-level tokens."""
         batch_size, num_datasets, num_rows, num_features = x_aux.shape
-        flat_x = x_aux.reshape(
-            batch_size * num_datasets,
-            num_rows,
-            num_features,
-        )
-        flat_y = y_aux.reshape(batch_size * num_datasets, num_rows)
-        flat_categorical_mask = categorical_mask_aux.reshape(
-            batch_size * num_datasets,
-            num_features,
-        )
-        has_row_padding = row_lengths is not None
         if row_lengths is None:
             row_lengths = torch.full(
                 (batch_size, num_datasets),
@@ -222,7 +429,21 @@ class KumoMetaTabular(nn.Module):
                 dtype=torch.int32,
                 device=x_aux.device,
             )
+        if support_lengths is None:
+            support_lengths = row_lengths
+
+        flat_x = x_aux.reshape(
+            batch_size * num_datasets,
+            num_rows,
+            num_features,
+        )
+        flat_y = y_aux.reshape(batch_size * num_datasets, -1)
+        flat_categorical_mask = categorical_mask_aux.reshape(
+            batch_size * num_datasets,
+            num_features,
+        )
         flat_row_lengths = row_lengths.reshape(-1).to(torch.int32)
+        flat_support_lengths = support_lengths.reshape(-1).to(torch.int32)
         flat_num_columns = (
             None if num_columns is None else num_columns.reshape(-1)
         )
@@ -232,13 +453,13 @@ class KumoMetaTabular(nn.Module):
             y=flat_y,
             categorical_mask=flat_categorical_mask,
             num_columns=flat_num_columns,
-            train_size=flat_row_lengths,
+            train_size=flat_support_lengths,
         )
         row_states = self.backbone.row_project(row_states)
         row_states = self.backbone.icl_block(
             x=row_states,
             y=flat_y,
-            train_size=flat_row_lengths,
+            train_size=flat_support_lengths,
             return_hidden_states=True,
         )
         row_states = row_states.reshape(
@@ -247,23 +468,24 @@ class KumoMetaTabular(nn.Module):
             num_rows,
             -1,
         )
-        row_padding_mask = None
-        if has_row_padding:
-            row_indices = torch.arange(num_rows, device=x_aux.device)
-            row_padding_mask = row_indices >= row_lengths[..., None]
-        return self.dataset_decoder(row_states, row_padding_mask)
+        return self.dataset_decoder(
+            row_states,
+            row_lengths.to(torch.long),
+            support_lengths.to(torch.long),
+            target_context,
+        )
 
     def forward(
         self,
-        x: Tensor,  # [B, R, C]
-        y: Tensor,  # [B, R_train]
-        categorical_mask: Tensor,  # [B, C]
-        auxiliary_memory: Tensor,  # [B, N, D]
+        x: Tensor,
+        y: Tensor,
+        categorical_mask: Tensor,
+        auxiliary_memory: Tensor,
         *,
-        auxiliary_mask: Tensor | None = None,  # [B, N]
-        num_columns: Tensor | None = None,  # [B]
-        train_size: Tensor | None = None,  # [B]
-    ) -> Tensor:  # [B, R or R_test, output_channels]
+        auxiliary_mask: Tensor | None = None,
+        num_columns: Tensor | None = None,
+        train_size: Tensor | None = None,
+    ) -> Tensor:
         """Predict target queries conditioned on auxiliary dataset tokens."""
         row_states = self.backbone.row_embedding(
             x=x,

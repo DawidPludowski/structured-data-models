@@ -688,6 +688,57 @@ def _finalize_metrics(
     return metrics
 
 
+def encode_auxiliary_memory(
+    model: KumoMetaTabular,
+    *,
+    x_aux: Tensor,
+    y_aux: Tensor,
+    categorical_mask_aux: Tensor,
+    x_target: Tensor,
+    y_support: Tensor,
+    categorical_mask_target: Tensor,
+    args: argparse.Namespace,
+) -> Tensor:
+    """Encode auxiliary datasets with the selected support/query convention."""
+    batch_size, num_datasets, num_rows, _ = x_aux.shape
+    if model.decoder_variant == "legacy":
+        # Historical condition: every auxiliary row has an observed label.
+        y_observed = y_aux
+        support_rows = num_rows
+    else:
+        support_rows = args.auxiliary_support_rows
+        y_observed = y_aux[..., :support_rows]
+
+    row_lengths = torch.full(
+        (batch_size, num_datasets),
+        num_rows,
+        dtype=torch.int32,
+        device=x_aux.device,
+    )
+    support_lengths = torch.full(
+        (batch_size, num_datasets),
+        support_rows,
+        dtype=torch.int32,
+        device=x_aux.device,
+    )
+    target_context = None
+    if model.requires_target_context:
+        target_context = model.encode_target_support(
+            x_support=x_target[:, : y_support.size(-1)],
+            y_support=y_support,
+            categorical_mask=categorical_mask_target,
+        )
+
+    return model.encode_auxiliary(
+        x_aux=x_aux,
+        y_aux=y_observed,
+        categorical_mask_aux=categorical_mask_aux,
+        row_lengths=row_lengths,
+        support_lengths=support_lengths,
+        target_context=target_context,
+    )
+
+
 @torch.inference_mode()
 def evaluate_family(
     model: KumoMetaTabular,
@@ -710,6 +761,7 @@ def evaluate_family(
         name: {
             "tokens": [],
             "family_ids": [],
+            "token_type_ids": [],
             "target_family_ids": [],
             "x_aux": [],
             "y_aux": [],
@@ -740,14 +792,18 @@ def evaluate_family(
         quantile_predictions: dict[str, Tensor] = {"baseline": baseline_quantiles}
         for flow_name in FLOW_NAMES:
             y_aux = batch["y_by_flow"][flow_name]
-            memory = model.encode_auxiliary(
+            memory = encode_auxiliary_memory(
+                model,
                 x_aux=batch["x_aux"],
                 y_aux=y_aux,
                 categorical_mask_aux=batch["categorical_mask_aux"],
+                x_target=x_target,
+                y_support=y_support,
+                categorical_mask_target=categorical_mask_target,
+                args=args,
             )
             if phase_label == "before":
-                # The auxiliary gates are still exactly zero before training.
-                # Reuse baseline predictions while retaining token encoding/audit.
+                # All auxiliary gates are still exactly zero before training.
                 quantile_predictions[flow_name] = baseline_quantiles
             else:
                 quantile_predictions[flow_name] = model(
@@ -760,9 +816,20 @@ def evaluate_family(
             remaining = token_audit_episodes - captured_episodes
             if remaining > 0:
                 take = min(remaining, memory.size(0))
-                token_parts[flow_name]["tokens"].append(memory[:take].detach().cpu())
+                tokens_per_dataset = memory.size(1) // args.auxiliary_datasets
+                token_parts[flow_name]["tokens"].append(
+                    memory[:take].detach().cpu()
+                )
                 token_parts[flow_name]["family_ids"].append(
-                    batch["family_ids_by_flow"][flow_name][:take].detach().cpu()
+                    batch["family_ids_by_flow"][flow_name][:take]
+                    .repeat_interleave(tokens_per_dataset, dim=1)
+                    .detach().cpu()
+                )
+                token_type_ids = torch.arange(tokens_per_dataset).repeat(
+                    args.auxiliary_datasets
+                )
+                token_parts[flow_name]["token_type_ids"].append(
+                    token_type_ids.unsqueeze(0).expand(take, -1)
                 )
                 token_parts[flow_name]["target_family_ids"].append(
                     torch.full((take,), target_family, dtype=torch.long)
@@ -953,37 +1020,80 @@ def _summarize_token_group(
 
 def summarize_token_geometry(
     token_audit: dict[str, dict[str, dict[str, Tensor]]],
+    token_type_names: tuple[str, ...],
 ) -> dict[str, Any]:
-    """Summarize decoder-token geometry overall and separately for each flow."""
+    """Summarize token geometry overall, by flow, and by token type."""
     by_flow: dict[str, Any] = {}
     all_token_chunks: list[Tensor] = []
     all_family_chunks: list[Tensor] = []
+    all_type_chunks: list[Tensor] = []
 
     for flow_index, flow_name in enumerate(FLOW_NAMES):
         token_chunks: list[Tensor] = []
         family_chunks: list[Tensor] = []
+        type_chunks: list[Tensor] = []
         for family_flows in token_audit.values():
             fields = family_flows[flow_name]
             if fields["tokens"].numel() == 0:
                 continue
             tokens = fields["tokens"].reshape(-1, fields["tokens"].size(-1))
             family_ids = fields["family_ids"].reshape(-1)
+            token_type_ids = fields["token_type_ids"].reshape(-1)
             token_chunks.append(tokens)
             family_chunks.append(family_ids)
+            type_chunks.append(token_type_ids)
             all_token_chunks.append(tokens)
             all_family_chunks.append(family_ids)
-        by_flow[flow_name] = _summarize_token_group(
-            token_chunks,
-            family_chunks,
-            seed=flow_index,
-        )
+            all_type_chunks.append(token_type_ids)
 
+        by_token_type = {}
+        if type_chunks:
+            flow_tokens = torch.cat(token_chunks)
+            flow_families = torch.cat(family_chunks)
+            flow_types = torch.cat(type_chunks)
+            for token_type_id, token_type_name in enumerate(token_type_names):
+                selected = flow_types == token_type_id
+                by_token_type[token_type_name] = _summarize_token_group(
+                    [flow_tokens[selected]],
+                    [flow_families[selected]],
+                    seed=flow_index * 10 + token_type_id,
+                )
+        by_flow[flow_name] = {
+            "all_token_types": _summarize_token_group(
+                token_chunks, family_chunks, seed=flow_index
+            ),
+            "by_token_type": by_token_type,
+        }
+
+    all_tokens = (
+        torch.cat(all_token_chunks)
+        if all_token_chunks
+        else torch.empty(0, 0)
+    )
+    all_families = (
+        torch.cat(all_family_chunks)
+        if all_family_chunks
+        else torch.empty(0, dtype=torch.long)
+    )
+    all_types = (
+        torch.cat(all_type_chunks)
+        if all_type_chunks
+        else torch.empty(0, dtype=torch.long)
+    )
+    all_by_type = {
+        token_type_name: _summarize_token_group(
+            [all_tokens[all_types == token_type_id]],
+            [all_families[all_types == token_type_id]],
+            seed=100 + token_type_id,
+        )
+        for token_type_id, token_type_name in enumerate(token_type_names)
+        if all_types.numel() and (all_types == token_type_id).any()
+    }
     return {
         "all_flows": _summarize_token_group(
-            all_token_chunks,
-            all_family_chunks,
-            seed=100,
+            all_token_chunks, all_family_chunks, seed=100
         ),
+        "by_token_type": all_by_type,
         "by_flow": by_flow,
     }
 
@@ -1005,7 +1115,8 @@ def evaluate_suite(
         )
         print(
             f"[{phase_label}] evaluating target family {family_name} "
-            f"({len(batches) * args.batch_size} episodes)",            flush=True,
+            f"({len(batches) * args.batch_size} episodes)",
+            flush=True,
         )
         family_metrics, family_tokens = evaluate_family(
             model,
@@ -1018,7 +1129,9 @@ def evaluate_suite(
         )
         results[family_name] = family_metrics
         token_audit[family_name] = family_tokens
-    geometry = summarize_token_geometry(token_audit)
+    geometry = summarize_token_geometry(
+        token_audit, model.dataset_decoder.token_type_names
+    )
     return results, token_audit, geometry
 
 
@@ -1031,10 +1144,18 @@ def clone_module_state(module: torch.nn.Module) -> dict[str, Tensor]:
 
 
 def clone_adapter_state(model: KumoMetaTabular) -> dict[str, dict[str, Tensor]]:
-    return {
+    state = {
         "dataset_decoder": clone_module_state(model.dataset_decoder),
         "auxiliary_attention": clone_module_state(model.auxiliary_attention),
     }
+    if any(
+        parameter.requires_grad
+        for parameter in model.target_context_pooler.parameters()
+    ):
+        state["target_context_pooler"] = clone_module_state(
+            model.target_context_pooler
+        )
+    return state
 
 
 def load_adapter_state(
@@ -1043,6 +1164,10 @@ def load_adapter_state(
 ) -> None:
     model.dataset_decoder.load_state_dict(state["dataset_decoder"])
     model.auxiliary_attention.load_state_dict(state["auxiliary_attention"])
+    if "target_context_pooler" in state:
+        model.target_context_pooler.load_state_dict(
+            state["target_context_pooler"]
+        )
 
 
 def train_regime(
@@ -1069,7 +1194,10 @@ def train_regime(
     gate_history: list[dict[str, Any]] = []
     start_time = time.perf_counter()
 
-    print(f"\n=== training regime: {regime} ===", flush=True)
+    print(
+        f"\n=== decoder={model.decoder_variant} regime={regime} ===",
+        flush=True,
+    )
     for step in range(1, args.steps + 1):
         model.train()
         model.backbone.eval()
@@ -1124,10 +1252,15 @@ def train_regime(
             dtype=torch.bool,
             device=device,
         )
-        memory = model.encode_auxiliary(
+        memory = encode_auxiliary_memory(
+            model,
             x_aux=x_auxiliary,
             y_aux=y_auxiliary,
             categorical_mask_aux=categorical_mask_auxiliary,
+            x_target=x_target,
+            y_support=y_support,
+            categorical_mask_target=categorical_mask_target,
+            args=args,
         )
         prediction = model(
             x=x_target,
@@ -1217,6 +1350,29 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--auxiliary-datasets", type=int, default=6)
     parser.add_argument("--auxiliary-rows", type=int, default=48)
+    parser.add_argument("--auxiliary-support-rows", type=int, default=24)
+    parser.add_argument(
+        "--decoder-variants",
+        nargs="+",
+        choices=(
+            "legacy",
+            "single",
+            "support",
+            "two_query",
+            "dual",
+            "target",
+            "target_dual",
+        ),
+        default=(
+            "legacy",
+            "single",
+            "support",
+            "two_query",
+            "dual",
+            "target",
+            "target_dual",
+        ),
+    )
     parser.add_argument("--target-support", type=int, default=6)
     parser.add_argument("--target-query", type=int, default=64)
     parser.add_argument("--num-features", type=int, default=4)
@@ -1253,6 +1409,12 @@ def main() -> None:
         parser.error("--token-audit-episodes must be between 0 and eval-episodes")
     if args.target_support < 2 or args.target_query < 1:
         parser.error("--target-support must be >= 2 and target-query >= 1")
+    if args.auxiliary_support_rows < 2 or args.auxiliary_support_rows >= args.auxiliary_rows:
+        parser.error(
+            "--auxiliary-support-rows must be >= 2 and smaller than --auxiliary-rows"
+        )
+    if not args.decoder_variants or len(set(args.decoder_variants)) != len(args.decoder_variants):
+        parser.error("--decoder-variants must contain unique variants")
     if not 0 < args.support_range < 1:
         parser.error("--support-range must be between 0 and 1")
     if args.num_features < 1:
@@ -1271,76 +1433,129 @@ def main() -> None:
 
     print(f"loading pretrained Kumo regression backbone on {device}...", flush=True)
     kumo = KumoTabular(task=Task.regression, size=args.size, device=device)
-    model = KumoMetaTabular(
-        backbone=kumo.models[Task.regression],
-        num_heads=8,
-        freeze_backbone=True,
-    ).to(device)
-    initial_adapter_state = clone_adapter_state(model)
-
-    trainable_ids = {
-        id(parameter) for parameter in model.parameters() if parameter.requires_grad
-    }
-    adapter_ids = {
-        id(parameter)
-        for module in (model.dataset_decoder, model.auxiliary_attention)
-        for parameter in module.parameters()
-        if parameter.requires_grad
-    }
-    if trainable_ids != adapter_ids:
-        raise RuntimeError(
-            "Expected dataset_decoder and auxiliary_attention to contain all "
-            "trainable parameters."
-        )
-
     print("building fixed evaluation episodes...", flush=True)
     evaluation_data = build_evaluation_data(args, device)
-    start_eval = time.perf_counter()
-    metrics_before, tokens_before, geometry_before = evaluate_suite(
-        model,
-        evaluation_data,
-        args=args,
-        seed=args.seed + 200_000,
-        phase_label="before",
-    )
-    print(
-        f"initial evaluation finished in {time.perf_counter() - start_eval:.1f}s",
-        flush=True,
-    )
 
-    experiments: dict[str, dict[str, Any]] = {}
-    for regime in args.regimes:
-        adapter_state, training_losses, gate_history, training_seconds = train_regime(
-            model,
-            args,
-            device,
-            regime,
-            initial_adapter_state,
+    decoder_experiments: dict[str, dict[str, dict[str, Any]]] = {}
+    metrics_before_by_variant: dict[str, Any] = {}
+    token_geometry_before_by_variant: dict[str, Any] = {}
+    token_audit_before_by_variant: dict[str, Any] = {}
+    runtime_by_variant: dict[str, Any] = {}
+    token_type_names_by_variant: dict[str, list[str]] = {}
+    trainable_parameter_counts_by_variant: dict[str, int] = {}
+
+    for variant_index, decoder_variant in enumerate(args.decoder_variants):
+        print(
+            f"\n######## decoder variant: {decoder_variant} "
+            f"({variant_index + 1}/{len(args.decoder_variants)}) ########",
+            flush=True,
         )
+        # Reset the seed so comparable modules start from reproducible initial
+        # values. Each variant keeps its own architecture-specific state.
+        torch.manual_seed(args.seed + 30_000)
+        if device.type == "cuda":
+            torch.cuda.manual_seed_all(args.seed + 30_000)
+        model = KumoMetaTabular(
+            backbone=kumo.models[Task.regression],
+            num_heads=8,
+            freeze_backbone=True,
+            decoder_variant=decoder_variant,
+        ).to(device)
+        initial_adapter_state = clone_adapter_state(model)
+        token_type_names_by_variant[decoder_variant] = list(
+            model.dataset_decoder.token_type_names
+        )
+        trainable_parameter_counts_by_variant[decoder_variant] = sum(
+            parameter.numel()
+            for parameter in model.parameters()
+            if parameter.requires_grad
+        )
+
+        trainable_ids = {
+            id(parameter)
+            for parameter in model.parameters()
+            if parameter.requires_grad
+        }
+        adapter_modules = [model.dataset_decoder, model.auxiliary_attention]
+        if any(
+            parameter.requires_grad
+            for parameter in model.target_context_pooler.parameters()
+        ):
+            adapter_modules.append(model.target_context_pooler)
+        adapter_ids = {
+            id(parameter)
+            for module in adapter_modules
+            for parameter in module.parameters()
+            if parameter.requires_grad
+        }
+        if trainable_ids != adapter_ids:
+            raise RuntimeError(
+                "Expected dataset_decoder, target_context_pooler, and "
+                "auxiliary_attention to contain all trainable parameters."
+            )
+
         start_eval = time.perf_counter()
-        metrics_after, tokens_after, geometry_after = evaluate_suite(
+        metrics_before, tokens_before, geometry_before = evaluate_suite(
             model,
             evaluation_data,
             args=args,
             seed=args.seed + 200_000,
-            phase_label=f"after:{regime}",
+            phase_label=f"before:{decoder_variant}",
         )
-        evaluation_seconds = time.perf_counter() - start_eval
         print(
-            f"after[{regime}] metrics: "
-            f"{json.dumps(_json_safe(metrics_after), sort_keys=True)}",
+            f"initial evaluation for {decoder_variant} finished in "
+            f"{time.perf_counter() - start_eval:.1f}s",
             flush=True,
         )
-        experiments[regime] = {
-            "metrics_after": metrics_after,
-            "token_geometry_after": geometry_after,
-            "token_audit_after": tokens_after,
-            "training_losses": training_losses,
-            "gate_history": gate_history,
-            "training_seconds": training_seconds,
-            "evaluation_seconds": evaluation_seconds,
-            "dataset_decoder": adapter_state["dataset_decoder"],
-            "auxiliary_attention": adapter_state["auxiliary_attention"],
+        metrics_before_by_variant[decoder_variant] = metrics_before
+        token_geometry_before_by_variant[decoder_variant] = geometry_before
+        token_audit_before_by_variant[decoder_variant] = tokens_before
+
+        variant_experiments: dict[str, dict[str, Any]] = {}
+        for regime in args.regimes:
+            adapter_state, training_losses, gate_history, training_seconds = train_regime(
+                model,
+                args,
+                device,
+                regime,
+                initial_adapter_state,
+            )
+            start_eval = time.perf_counter()
+            metrics_after, tokens_after, geometry_after = evaluate_suite(
+                model,
+                evaluation_data,
+                args=args,
+                seed=args.seed + 200_000,
+                phase_label=f"after:{decoder_variant}:{regime}",
+            )
+            evaluation_seconds = time.perf_counter() - start_eval
+            print(
+                f"after[{decoder_variant}/{regime}] metrics: "
+                f"{json.dumps(_json_safe(metrics_after), sort_keys=True)}",
+                flush=True,
+            )
+            variant_experiments[regime] = {
+                "metrics_after": metrics_after,
+                "token_geometry_after": geometry_after,
+                "token_audit_after": tokens_after,
+                "training_losses": training_losses,
+                "gate_history": gate_history,
+                "training_seconds": training_seconds,
+                "evaluation_seconds": evaluation_seconds,
+                "dataset_decoder": adapter_state["dataset_decoder"],
+                "target_context_pooler": adapter_state.get("target_context_pooler"),
+                "auxiliary_attention": adapter_state["auxiliary_attention"],
+            }
+        decoder_experiments[decoder_variant] = variant_experiments
+        runtime_by_variant[decoder_variant] = {
+            "training_seconds": sum(
+                result["training_seconds"]
+                for result in variant_experiments.values()
+            ),
+            "evaluation_seconds": sum(
+                result["evaluation_seconds"]
+                for result in variant_experiments.values()
+            ),
         }
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -1350,7 +1565,13 @@ def main() -> None:
         "run_total_seconds": time.perf_counter() - run_start,
         "size": args.size,
         "seed": args.seed,
-        "config": _json_safe(vars(args) | {"regimes": list(args.regimes)}),
+        "config": _json_safe(
+            vars(args)
+            | {
+                "regimes": list(args.regimes),
+                "decoder_variants": list(args.decoder_variants),
+            }
+        ),
         "family_id_to_name": {str(key): value for key, value in FAMILY_NAMES.items()},
         "family_definitions": {
             "fourier": "sin(pi*x) / pi",
@@ -1363,10 +1584,20 @@ def main() -> None:
         "held_out_families": [FAMILY_NAMES[family] for family in HELD_OUT_FAMILIES],
         "family_offset": {FAMILY_NAMES[SHIFTED_FAMILY]: SHIFTED_OFFSET},
         "auxiliary_flows": list(FLOW_NAMES),
-        "metrics_before": metrics_before,
-        "token_geometry_before": geometry_before,
-        "token_audit_before": tokens_before,
-        "experiments": experiments,
+        "decoder_token_types": token_type_names_by_variant,
+        "metrics_before_by_decoder_variant": metrics_before_by_variant,
+        "token_geometry_before_by_decoder_variant": token_geometry_before_by_variant,
+        "token_audit_before_by_decoder_variant": token_audit_before_by_variant,
+        "decoder_experiments": decoder_experiments,
+        "runtime_by_decoder_variant": runtime_by_variant,
+        "trainable_parameter_counts_by_decoder_variant": (
+            trainable_parameter_counts_by_variant
+        ),
+        # Backwards-compatible aliases expose the first requested decoder.
+        "metrics_before": metrics_before_by_variant[args.decoder_variants[0]],
+        "token_geometry_before": token_geometry_before_by_variant[args.decoder_variants[0]],
+        "token_audit_before": token_audit_before_by_variant[args.decoder_variants[0]],
+        "experiments": decoder_experiments[args.decoder_variants[0]],
         "torch_version": torch.__version__,
     }
     torch.save(payload, args.output)
@@ -1374,19 +1605,30 @@ def main() -> None:
     json_payload = {
         key: value
         for key, value in payload.items()
-        if key not in ("token_audit_before", "experiments")
+        if key not in (
+            "token_audit_before_by_decoder_variant",
+            "token_audit_before",
+            "experiments",
+            "decoder_experiments",
+        )
     }
-    json_payload["experiments"] = {
-        regime: {
-            "metrics_after": result["metrics_after"],
-            "token_geometry_after": result["token_geometry_after"],
-            "training_losses": result["training_losses"],
-            "gate_history": result["gate_history"],
-            "training_seconds": result["training_seconds"],
-            "evaluation_seconds": result["evaluation_seconds"],
+    json_payload["decoder_experiments"] = {
+        variant: {
+            regime: {
+                "metrics_after": result["metrics_after"],
+                "token_geometry_after": result["token_geometry_after"],
+                "training_losses": result["training_losses"],
+                "gate_history": result["gate_history"],
+                "training_seconds": result["training_seconds"],
+                "evaluation_seconds": result["evaluation_seconds"],
+            }
+            for regime, result in variant_results.items()
         }
-        for regime, result in experiments.items()
+        for variant, variant_results in decoder_experiments.items()
     }
+    json_payload["experiments"] = json_payload["decoder_experiments"][
+        args.decoder_variants[0]
+    ]
     json_path = args.output.with_suffix(".json")
     json_path.write_text(json.dumps(_json_safe(json_payload), indent=2))
     print(f"saved detailed results and token audit to {args.output}", flush=True)
