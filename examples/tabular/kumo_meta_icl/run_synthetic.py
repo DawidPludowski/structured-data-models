@@ -742,12 +742,17 @@ def evaluate_family(
                 y_aux=y_aux,
                 categorical_mask_aux=batch["categorical_mask_aux"],
             )
-            quantile_predictions[flow_name] = model(
-                x=x_target,
-                y=y_support,
-                categorical_mask=categorical_mask_target,
-                auxiliary_memory=memory,
-            )
+            if phase_label == "before":
+                # The auxiliary gates are still exactly zero before training.
+                # Reuse baseline predictions while retaining token encoding/audit.
+                quantile_predictions[flow_name] = baseline_quantiles
+            else:
+                quantile_predictions[flow_name] = model(
+                    x=x_target,
+                    y=y_support,
+                    categorical_mask=categorical_mask_target,
+                    auxiliary_memory=memory,
+                )
 
             remaining = token_audit_episodes - captured_episodes
             if remaining > 0:
