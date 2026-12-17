@@ -588,6 +588,10 @@ def build_evaluation_data(
                     ][:, 0].detach().cpu().tolist(),
                 },
                 "auxiliary": {
+                    "family_id_by_flow": {
+                        flow_name: ids.detach().cpu().tolist()
+                        for flow_name, ids in family_ids_by_flow.items()
+                    },
                     "num_features": auxiliary_num_columns.detach().cpu().tolist(),
                     "total_rows": auxiliary_rows,
                     "support_rows": auxiliary_support_rows,
@@ -1649,6 +1653,8 @@ def train_regime(
             task_trait_history.append(
                 {
                     "step": step,
+                    "target_family_id": target_family_ids.detach().cpu().tolist(),
+                    "auxiliary_family_id": auxiliary_family_ids.detach().cpu().tolist(),
                     "target_num_features": target_num_columns.detach().cpu().tolist(),
                     "auxiliary_num_features": auxiliary_num_columns.detach().cpu().tolist(),
                     "target_support_rows": target_support_rows,
