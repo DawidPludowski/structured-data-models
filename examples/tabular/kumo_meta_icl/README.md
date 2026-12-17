@@ -1,5 +1,117 @@
 # Kumo Meta-ICL: auxiliary dataset decoder sweep
 
+## Recommended experiment: hierarchical task relatedness
+
+The next experiment tests whether the decoder can use auxiliary observations to infer the **specific target function**, rather than only learning a population-level prior.
+
+The five existing function families are unchanged. Each episode first samples one latent parameter vector (coefficients, intercept, and interaction weights). Target and auxiliary task parameters are then sampled as
+
+`theta_task = sqrt(rho) * theta_shared + sqrt(1-rho) * theta_private`.
+
+The shared and private components have the same marginal variance, so `rho` is the target/auxiliary parameter correlation:
+
+| rho | Meaning |
+|---:|---|
+| 0.0 | Independent target and auxiliary parameters; negative control matching the old independence assumption |
+| 0.5 | Partially related tasks |
+| 0.9 | Strongly related tasks |
+| 1.0 | Same latent coefficients/intercept/interaction weights; positive transfer control |
+
+This correlation is applied only when an auxiliary task has the same function-family ID as its target. The `unrelated` evaluation flow has different families and rho zero; `mixed` combines related and unrelated auxiliary tasks; `shuffled` preserves the related latent parameters but shuffles labels across rows to break the input/label correspondence.
+
+### Calibration defaults
+
+The first run intentionally uses an easy learnability setting to isolate the relatedness question:
+
+| Setting | Default |
+|---|---:|
+| Decoder | `dual` only |
+| Training regime | `matched_only` |
+| Target / auxiliary features | 1 |
+| Target support | 32 |
+| Target query | 64 |
+| Target support domain | `[-1, 1]` |
+| Query domain | `[-1, 1]` |
+| Auxiliary tasks | 6 |
+| Auxiliary labelled support | 64 |
+| Auxiliary rows | 80 |
+| Observation noise | 0 |
+| Interactions | Disabled |
+| rho values during training | `0, 0.5, 0.9, 1` |
+| Evaluation | 32 episodes per family and rho |
+
+This is Stage A/B: establish learnability in one-dimensional interpolation, then measure how performance changes with target/auxiliary parameter correlation. Noise, dimensionality, interactions and low-support regimes should be reintroduced only after this experiment demonstrates a transfer signal.
+
+### Early stopping
+
+Training loss is not used for stopping because every optimizer step sees newly sampled tasks. Instead, the script builds one **fixed validation bank of 64 fresh tasks**, balanced over the three training families and rho values. It evaluates matched-memory pinball loss every 25 steps.
+
+Default rule: minimum 150 optimizer steps, patience of 6 consecutive validation checks without an improvement of at least `1e-4`, maximum 600 steps. The checkpoint with the best validation loss is restored before final test evaluation. Final evaluation episodes are not used for checkpoint selection. The JSON summary records the full validation history, stopping decision and selected step.
+
+### Run locally
+
+Smoke test (still requires loading the pretrained Kumo checkpoint):
+
+```bash
+uv run python examples/tabular/kumo_meta_icl/run_synthetic.py \
+  --steps 2 --batch-size 2 --auxiliary-datasets 2 \
+  --auxiliary-rows 8 --auxiliary-support-rows 4 \
+  --target-support 4 --min-target-support 4 \
+  --target-query 4 --min-target-query 4 \
+  --num-features 1 --min-num-features 1 \
+  --min-auxiliary-rows 8 --min-auxiliary-support-rows 4 \
+  --rho-values 0 1 --validation-episodes 4 --eval-episodes 4 \
+  --token-audit-episodes 0 --decoder-variants dual \
+  --regimes matched_only --early-stopping-min-steps 1 \
+  --output runs/kumo_meta_icl_hierarchical/smoke.pt
+```
+
+Full local run for one seed:
+
+```bash
+uv run python examples/tabular/kumo_meta_icl/run_synthetic.py \
+  --decoder-variants dual --regimes matched_only \
+  --output runs/kumo_meta_icl_hierarchical/dual/seed_0.pt
+```
+
+The default settings already select one decoder, one regime, the easy calibration data, rho sweep and early stopping. The explicit flags above are useful when overriding defaults.
+
+### Slurm: five seeds
+
+The dedicated script runs only `dual` / `matched_only` for seeds 0–4. It does not use `sbatch --export`, writes to a new result directory, and refuses to overwrite an existing checkpoint or JSON file.
+
+```bash
+mkdir -p logs runs/kumo_meta_icl_hierarchical/dual
+sbatch examples/tabular/kumo_meta_icl/slurm/run_hierarchical.sbatch
+```
+
+Outputs:
+
+```text
+runs/kumo_meta_icl_hierarchical/
+  dual/
+    seed_0.pt
+    seed_0.json
+    ...
+    seed_4.pt
+    seed_4.json
+```
+
+The existing `run_array.sbatch` remains the previous multi-decoder rich-trait sweep and is not changed by this focused experiment.
+
+### How to read the result
+
+The main plot is matched-memory gain versus rho. Also compare matched against shuffled and unrelated:
+
+- A rising gain over `support_mean` and Kumo baseline as rho increases is evidence that the decoder uses information about the target's actual latent function.
+- A matched advantage over shuffled indicates that row-level input/label correspondence matters.
+- No gain at rho=1, despite the clean one-feature interpolation setting, suggests the current decoder/training pathway is not exploiting even highly informative auxiliary tasks.
+- Improvement only at large rho indicates that task-level transfer requires substantial similarity.
+
+The analysis notebook adds a rho-stratified table, paired seed-level gains, and validation/early-stopping plots.
+
+---
+
 This experiment compares seven ways to compress each auxiliary dataset into
 memory tokens. The pretrained Kumo regression backbone remains frozen; only
 the selected decoder poolers, target-support pooler (for conditioned variants),
