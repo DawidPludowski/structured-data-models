@@ -2,6 +2,11 @@ import pytest
 import torch
 from torch import Tensor, nn
 
+from examples.tabular.kumo_meta_icl.run_synthetic import (
+    render_labels,
+    sample_feature_counts,
+    sample_label_parameters,
+)
 from sdm.models.kumo.tabular.meta import (
     TARGET_CONDITIONED_VARIANTS,
     DatasetTokenDecoder,
@@ -174,3 +179,60 @@ def test_shared_adapter_modules_start_from_paired_initialization() -> None:
         torch.testing.assert_close(
             value, target_dual.target_context_pooler.state_dict()[key]
         )
+
+
+
+def test_synthetic_generator_samples_noise_and_interaction_traits() -> None:
+    generator = torch.Generator(device="cpu").manual_seed(17)
+    batch_size, num_datasets, rows, max_features = 3, 2, 11, 5
+    x = torch.randn(batch_size, num_datasets, rows, max_features)
+    num_columns = torch.tensor([[1, 2], [3, 4], [5, 1]])
+    noise_std = torch.tensor([[0.0, 0.01], [0.05, 0.1], [0.01, 0.05]])
+
+    parameters = sample_label_parameters(
+        x,
+        generator,
+        noise_std,
+        interaction_probability=1.0,
+        num_columns=num_columns,
+    )
+    family_ids = torch.tensor([0, 1, 2])
+    y = render_labels(x, family_ids, parameters)
+
+    assert y.shape == (batch_size, num_datasets, rows)
+    assert torch.isfinite(y).all()
+    torch.testing.assert_close(parameters["noise_std"], noise_std)
+    assert torch.equal(
+        parameters["interaction_enabled"],
+        num_columns >= 2,
+    )
+    assert torch.equal(
+        parameters["interaction_mask"].sum(dim=-1),
+        parameters["interaction_feature_count"],
+    )
+    assert (parameters["interaction_feature_count"] <= num_columns).all()
+
+
+def test_synthetic_generator_can_disable_interactions() -> None:
+    generator = torch.Generator(device="cpu").manual_seed(23)
+    x = torch.randn(2, 3, 7, 4)
+    num_columns = torch.tensor([[1, 2, 4], [3, 4, 2]])
+    parameters = sample_label_parameters(
+        x,
+        generator,
+        0.01,
+        interaction_probability=0.0,
+        num_columns=num_columns,
+    )
+    assert not parameters["interaction_enabled"].any()
+    assert not parameters["interaction_mask"].any()
+    y = render_labels(x, torch.tensor([0, 1]), parameters)
+    assert torch.isfinite(y).all()
+
+
+def test_sample_feature_counts_respects_requested_range() -> None:
+    generator = torch.Generator(device="cpu").manual_seed(29)
+    counts = sample_feature_counts(8, 6, 1, 7, torch.device("cpu"), generator)
+    assert counts.shape == (8, 6)
+    assert counts.min() >= 1
+    assert counts.max() <= 7
