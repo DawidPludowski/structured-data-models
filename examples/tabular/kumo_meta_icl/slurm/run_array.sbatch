@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-#SBATCH --job-name=kumo-meta-decoder
+#SBATCH --job-name=kumo-meta-rich
 #SBATCH --output=logs/%x-%A_%a.out
 #SBATCH --error=logs/%x-%A_%a.err
 #SBATCH --array=0-34%2
@@ -16,16 +16,24 @@ cd "${SLURM_SUBMIT_DIR:-$PWD}"
 
 # Keep experiment settings here so submission does not depend on sbatch --export.
 NUM_SEEDS=5
-OUTPUT_ROOT="runs/kumo_meta_icl_decoder_sweep"
+OUTPUT_ROOT="runs/kumo_meta_icl_rich_traits"
 STEPS=600
 EVAL_EPISODES=128
 TOKEN_AUDIT_EPISODES=16
 BATCH_SIZE=4
 AUXILIARY_DATASETS=6
-AUXILIARY_ROWS=48
-AUXILIARY_SUPPORT_ROWS=24
-TARGET_SUPPORT=6
+AUXILIARY_ROWS=64
+AUXILIARY_SUPPORT_ROWS=32
+TARGET_SUPPORT=24
 TARGET_QUERY=64
+MIN_TARGET_SUPPORT=4
+MIN_TARGET_QUERY=32
+MIN_AUXILIARY_ROWS=32
+MIN_AUXILIARY_SUPPORT_ROWS=8
+NUM_FEATURES=8
+MIN_NUM_FEATURES=1
+NOISE_STD_VALUES=(0.0 0.01 0.05 0.1)
+INTERACTION_PROBABILITY=0.5
 BOOTSTRAP_REPLICATES=1000
 MODEL_SIZE=small
 DECODER_VARIANTS=(legacy single support two_query dual target target_dual)
@@ -59,6 +67,14 @@ uv run python examples/tabular/kumo_meta_icl/run_synthetic.py \
     --auxiliary-support-rows "${AUXILIARY_SUPPORT_ROWS}" \
     --target-support "${TARGET_SUPPORT}" \
     --target-query "${TARGET_QUERY}" \
+    --min-target-support "${MIN_TARGET_SUPPORT}" \
+    --min-target-query "${MIN_TARGET_QUERY}" \
+    --num-features "${NUM_FEATURES}" \
+    --min-num-features "${MIN_NUM_FEATURES}" \
+    --min-auxiliary-rows "${MIN_AUXILIARY_ROWS}" \
+    --min-auxiliary-support-rows "${MIN_AUXILIARY_SUPPORT_ROWS}" \
+    --noise-std-values "${NOISE_STD_VALUES[@]}" \
+    --interaction-probability "${INTERACTION_PROBABILITY}" \
     --eval-episodes "${EVAL_EPISODES}" \
     --token-audit-episodes "${TOKEN_AUDIT_EPISODES}" \
     --bootstrap-replicates "${BOOTSTRAP_REPLICATES}" \
