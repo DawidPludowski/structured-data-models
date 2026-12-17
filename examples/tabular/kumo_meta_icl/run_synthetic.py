@@ -1202,6 +1202,48 @@ def encode_auxiliary_memory(
 
 
 @torch.inference_mode()
+@torch.inference_mode()
+def evaluate_validation_loss(
+    model: KumoMetaTabular,
+    batches: list[dict[str, Any]],
+    args: argparse.Namespace,
+) -> float:
+    """Evaluate matched-memory pinball loss on a fixed, held-out task bank."""
+    model.eval()
+    model.backbone.eval()
+    weighted_loss = 0.0
+    total_targets = 0
+
+    for batch in batches:
+        memory = encode_auxiliary_memory(
+            model,
+            x_aux=batch["x_aux"],
+            y_aux=batch["y_by_flow"]["matched"],
+            categorical_mask_aux=batch["categorical_mask_aux"],
+            x_target=batch["x_target"],
+            y_support=batch["y_support"],
+            categorical_mask_target=batch["categorical_mask_target"],
+            args=args,
+            auxiliary_support_rows=batch["auxiliary_support_rows"],
+            num_columns_aux=batch["auxiliary_num_columns"],
+            num_columns_target=batch["target_num_columns"],
+        )
+        prediction = model(
+            x=batch["x_target"],
+            y=batch["y_support"],
+            categorical_mask=batch["categorical_mask_target"],
+            auxiliary_memory=memory,
+            num_columns=batch["target_num_columns"],
+        )
+        count = batch["y_query"].numel()
+        weighted_loss += float(pinball_loss(prediction, batch["y_query"])) * count
+        total_targets += count
+
+    if total_targets == 0:
+        raise RuntimeError("Validation bank contains no query targets.")
+    return weighted_loss / total_targets
+
+
 def evaluate_family(
     model: KumoMetaTabular,
     batches: list[dict[str, Any]],
@@ -1662,14 +1704,17 @@ def train_regime(
     device: torch.device,
     regime: str,
     initial_adapter_state: dict[str, dict[str, Tensor]],
+    validation_batches: list[dict[str, Any]],
 ) -> tuple[
     dict[str, dict[str, Tensor]],
     list[float],
     list[dict[str, Any]],
     list[dict[str, Any]],
+    list[dict[str, Any]],
+    dict[str, Any],
     float,
 ]:
-    """Train one arm from the same initialization on varied task traits."""
+    """Train one arm and stop using a fixed validation bank, not noisy train loss."""
     load_adapter_state(model, initial_adapter_state)
     torch.manual_seed(args.seed + 20_000)
     if device.type == "cuda":
@@ -1685,10 +1730,20 @@ def train_regime(
     losses: list[Tensor] = []
     gate_history: list[dict[str, Any]] = []
     task_trait_history: list[dict[str, Any]] = []
+    validation_history: list[dict[str, Any]] = []
     start_time = time.perf_counter()
 
+    best_adapter_state = clone_adapter_state(model)
+    best_validation_loss = evaluate_validation_loss(
+        model, validation_batches, args
+    )
+    best_step = 0
+    stale_validation_checks = 0
+    validation_history.append({"step": 0, "pinball_loss": best_validation_loss})
+
     print(
-        f"\n=== decoder={model.decoder_variant} regime={regime} ===",
+        f"\n=== decoder={model.decoder_variant} regime={regime} "
+        f"initial_validation={best_validation_loss:.6f} ===",
         flush=True,
     )
     for step in range(1, args.steps + 1):
@@ -1715,8 +1770,15 @@ def train_regime(
         else:
             raise ValueError(f"Unknown training regime: {regime}")
 
-        # Use fixed padded feature width but vary the logical feature count
-        # independently for every target and auxiliary task.
+        target_rho = sample_task_relatedness(
+            args.batch_size, args.rho_values, device, data_generator
+        )
+        shared_latents = sample_episode_latents(
+            args.batch_size, args.num_features, device, data_generator
+        )
+
+        # Keep the existing task traits, but correlate the target and auxiliary
+        # latent coefficients/intercepts/interaction weights at the requested rho.
         target_num_columns = sample_feature_counts(
             args.batch_size, 1, args.min_num_features, args.num_features,
             device, data_generator,
@@ -1757,12 +1819,20 @@ def train_regime(
             device,
             data_generator,
         )
-        auxiliary_parameters = sample_label_parameters(
+        auxiliary_private_parameters = sample_label_parameters(
             x_auxiliary,
             data_generator,
             auxiliary_noise_std,
             interaction_probability=args.interaction_probability,
             num_columns=auxiliary_num_columns,
+        )
+        auxiliary_rho = target_rho[:, None].expand(
+            -1, args.auxiliary_datasets
+        ) * (auxiliary_family_ids == target_family_ids[:, None]).to(torch.float32)
+        auxiliary_parameters = apply_shared_task_latents(
+            auxiliary_private_parameters,
+            shared_latents,
+            auxiliary_rho,
         )
         y_auxiliary = render_labels(
             x_auxiliary, auxiliary_family_ids, auxiliary_parameters
@@ -1787,6 +1857,8 @@ def train_regime(
             target_noise_std,
             interaction_probability=args.interaction_probability,
             num_columns=target_num_columns,
+            shared_latents=shared_latents,
+            coefficient_correlation=target_rho,
         )
         categorical_mask_target = torch.zeros(
             args.batch_size,
@@ -1821,10 +1893,7 @@ def train_regime(
         optimizer.step()
         losses.append(loss.detach())
 
-        # Retain task traits for every optimizer step, not only progress logs.
-        # Keep small detached tensors on-device during training. They are
-        # transferred to CPU in batches after the loop to avoid per-step CUDA
-        # synchronization just for experiment metadata.
+        # Retain episode traits with every optimizer step for later auditing.
         task_trait_history.append(
             {
                 "step": step,
@@ -1846,6 +1915,8 @@ def train_regime(
                 "auxiliary_interaction_feature_count": auxiliary_parameters[
                     "interaction_feature_count"
                 ].detach(),
+                "target_coefficient_correlation": target_rho.detach(),
+                "auxiliary_coefficient_correlation": auxiliary_rho.detach(),
             }
         )
 
@@ -1868,18 +1939,57 @@ def train_regime(
             print(
                 f"[{regime}] step={step}/{args.steps} "
                 f"pinball_loss={float(loss.detach()):.5f} "
-                f"features=(target:{target_num_columns.float().mean().item():.1f},"
-                f"aux:{auxiliary_num_columns.float().mean().item():.1f}) "
-                f"rows=(target:{target_support_rows}+{target_query_rows},"
-                f"aux:{auxiliary_support_rows}/{auxiliary_rows}) "
-                f"noise=(target:{target_parameters['noise_std'].mean().item():.3g},"
-                f"aux:{auxiliary_parameters['noise_std'].mean().item():.3g}) "
+                f"rho={target_rho.float().mean().item():.2f} "
                 f"gates={[round(gate, 4) for gate in gates]} "
-                f"grad_norm={float(gradient_norm.detach()):.3f} elapsed={elapsed:.1f}s",
+                f"grad_norm={float(gradient_norm.detach()):.3f} "
+                f"elapsed={elapsed:.1f}s",
                 flush=True,
             )
 
-    loss_history = torch.stack(losses).cpu().tolist()
+        if step % args.early_stopping_interval == 0 or step == args.steps:
+            validation_loss = evaluate_validation_loss(
+                model, validation_batches, args
+            )
+            validation_history.append(
+                {"step": step, "pinball_loss": validation_loss}
+            )
+            improved = validation_loss < (
+                best_validation_loss - args.early_stopping_min_delta
+            )
+            if improved:
+                best_validation_loss = validation_loss
+                best_step = step
+                best_adapter_state = clone_adapter_state(model)
+                stale_validation_checks = 0
+            elif step >= args.early_stopping_min_steps:
+                stale_validation_checks += 1
+
+            print(
+                f"[{regime}] validation step={step} "
+                f"pinball_loss={validation_loss:.6f} "
+                f"best={best_validation_loss:.6f}@{best_step} "
+                f"stale={stale_validation_checks}/{args.early_stopping_patience}",
+                flush=True,
+            )
+            if (
+                args.early_stopping
+                and step >= args.early_stopping_min_steps
+                and stale_validation_checks >= args.early_stopping_patience
+            ):
+                print(
+                    f"[{regime}] early stopping at step {step}; "
+                    f"restoring step {best_step}",
+                    flush=True,
+                )
+                break
+
+    final_step = len(losses)
+    if args.early_stopping:
+        load_adapter_state(model, best_adapter_state)
+        selected_state = best_adapter_state
+    else:
+        selected_state = clone_adapter_state(model)
+
     tensor_trait_keys = (
         "target_family_id",
         "auxiliary_family_id",
@@ -1891,6 +2001,8 @@ def train_regime(
         "auxiliary_interaction",
         "target_interaction_feature_count",
         "auxiliary_interaction_feature_count",
+        "target_coefficient_correlation",
+        "auxiliary_coefficient_correlation",
     )
     stacked_traits = {
         key: torch.stack([record[key] for record in task_trait_history], dim=0)
@@ -1916,11 +2028,24 @@ def train_regime(
         )
         task_trait_records.append(trait_record)
 
+    early_stopping_summary = {
+        "enabled": args.early_stopping,
+        "stopped_early": final_step < args.steps,
+        "steps_completed": final_step,
+        "best_step": best_step if args.early_stopping else final_step,
+        "best_validation_pinball_loss": best_validation_loss,
+        "patience": args.early_stopping_patience,
+        "validation_interval": args.early_stopping_interval,
+        "minimum_steps": args.early_stopping_min_steps,
+        "minimum_delta": args.early_stopping_min_delta,
+    }
     return (
-        clone_adapter_state(model),
-        loss_history,
+        selected_state,
+        torch.stack(losses).cpu().tolist(),
         gate_history,
         task_trait_records,
+        validation_history,
+        early_stopping_summary,
         time.perf_counter() - start_time,
     )
 
