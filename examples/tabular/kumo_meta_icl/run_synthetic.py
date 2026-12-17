@@ -93,13 +93,110 @@ def family_basis(x: Tensor, family_ids: Tensor) -> Tensor:
     )
 
 
+def sample_integer(
+    low: int,
+    high: int,
+    device: torch.device,
+    generator: torch.Generator,
+) -> int:
+    """Draw one inclusive integer from a reproducible device-local generator."""
+    if low > high:
+        raise ValueError(f"Invalid integer range [{low}, {high}]")
+    return int(
+        torch.randint(low, high + 1, (), device=device, generator=generator).item()
+    )
+
+
+def sample_noise_levels(
+    batch_size: int,
+    num_datasets: int,
+    noise_std_values: tuple[float, ...] | list[float],
+    device: torch.device,
+    generator: torch.Generator,
+) -> Tensor:
+    """Sample an independent observation-noise level for every task."""
+    levels = torch.as_tensor(noise_std_values, device=device, dtype=torch.float32)
+    indices = torch.randint(
+        levels.numel(),
+        (batch_size, num_datasets),
+        device=device,
+        generator=generator,
+    )
+    return levels[indices]
+
+
 def sample_label_parameters(
     x: Tensor,
     generator: torch.Generator,
-    noise_std: float,
+    noise_std: float | Tensor,
+    interaction_probability: float = 0.0,
 ) -> dict[str, Tensor]:
-    """Sample task coefficients, intercept noise, and observation noise once."""
+    """Sample coefficients and task traits for a batch of synthetic tasks.
+
+    Interactions select a random subset of at least two features, project them
+    to one scalar, and apply the same family basis to that projection. This is
+    an alternative task construction, not an additional function family.
+    """
     batch_size, num_datasets, num_rows, num_features = x.shape
+    if isinstance(noise_std, Tensor):
+        noise_levels = noise_std.to(device=x.device, dtype=torch.float32)
+        if noise_levels.shape != (batch_size, num_datasets):
+            raise ValueError(
+                "noise_std tensor must have shape "
+                f"[{batch_size}, {num_datasets}], got {tuple(noise_levels.shape)}"
+            )
+    else:
+        noise_levels = torch.full(
+            (batch_size, num_datasets),
+            float(noise_std),
+            device=x.device,
+            dtype=torch.float32,
+        )
+
+    interaction_enabled = (
+        torch.rand(
+            batch_size,
+            num_datasets,
+            device=x.device,
+            generator=generator,
+        )
+        < interaction_probability
+    ) & (num_features >= 2)
+
+    if num_features >= 2:
+        interaction_counts = torch.randint(
+            2,
+            num_features + 1,
+            (batch_size, num_datasets),
+            device=x.device,
+            generator=generator,
+        )
+        feature_order = torch.rand(
+            batch_size,
+            num_datasets,
+            num_features,
+            device=x.device,
+            generator=generator,
+        ).argsort(dim=-1)
+        feature_ranks = feature_order.argsort(dim=-1)
+        interaction_counts = torch.where(
+            interaction_enabled,
+            interaction_counts,
+            torch.zeros_like(interaction_counts),
+        )
+        interaction_mask = feature_ranks < interaction_counts[..., None]
+    else:
+        interaction_counts = torch.zeros(
+            batch_size, num_datasets, device=x.device, dtype=torch.long
+        )
+        interaction_mask = torch.zeros(
+            batch_size,
+            num_datasets,
+            num_features,
+            device=x.device,
+            dtype=torch.bool,
+        )
+
     return {
         "coefficients": 0.6
         * torch.randn(
@@ -117,11 +214,23 @@ def sample_label_parameters(
             device=x.device,
             generator=generator,
         ),
-        "observation_noise": noise_std
+        "observation_noise": noise_levels[..., None]
         * torch.randn(
             batch_size,
             num_datasets,
             num_rows,
+            device=x.device,
+            generator=generator,
+        ),
+        "noise_std": noise_levels,
+        "interaction_enabled": interaction_enabled,
+        "interaction_feature_count": interaction_counts,
+        "interaction_mask": interaction_mask,
+        "interaction_weights": 0.6
+        * torch.randn(
+            batch_size,
+            num_datasets,
+            num_features,
             device=x.device,
             generator=generator,
         ),
@@ -133,7 +242,7 @@ def render_labels(
     family_ids: Tensor,
     parameters: dict[str, Tensor],
 ) -> Tensor:
-    """Render task labels using shared task parameters and selected family bases."""
+    """Render task labels from a function family plus task-level traits."""
     if family_ids.ndim == 1:
         family_ids = family_ids[:, None].expand(-1, x.size(1))
     basis = family_basis(x, family_ids)
@@ -142,8 +251,24 @@ def render_labels(
         SHIFTED_OFFSET,
         0.0,
     )[..., None]
-    y = (basis * parameters["coefficients"][:, :, None, :]).sum(dim=-1)
-    y = y / x.size(-1) ** 0.5
+    additive = (
+        basis * parameters["coefficients"][:, :, None, :]
+    ).sum(dim=-1) / x.size(-1) ** 0.5
+
+    interaction_count = parameters["interaction_feature_count"].clamp_min(1)
+    interaction_projection = (
+        x
+        * parameters["interaction_weights"][:, :, None, :]
+        * parameters["interaction_mask"][:, :, None, :]
+    ).sum(dim=-1) / interaction_count[:, :, None].to(x.dtype).sqrt()
+    interaction = family_basis(
+        interaction_projection.unsqueeze(-1), family_ids
+    ).squeeze(-1)
+    y = torch.where(
+        parameters["interaction_enabled"][..., None],
+        interaction,
+        additive,
+    )
     y = y + family_offset + parameters["intercept_noise"]
     return y + parameters["observation_noise"]
 
