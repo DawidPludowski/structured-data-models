@@ -1408,8 +1408,14 @@ def train_regime(
     device: torch.device,
     regime: str,
     initial_adapter_state: dict[str, dict[str, Tensor]],
-) -> tuple[dict[str, dict[str, Tensor]], list[float], list[dict[str, Any]], float]:
-    """Train one arm from the same initialization and paired sampled episodes."""
+) -> tuple[
+    dict[str, dict[str, Tensor]],
+    list[float],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    float,
+]:
+    """Train one arm from the same initialization on varied task traits."""
     load_adapter_state(model, initial_adapter_state)
     torch.manual_seed(args.seed + 20_000)
     if device.type == "cuda":
@@ -1424,6 +1430,7 @@ def train_regime(
     family_tensor = torch.tensor(TRAIN_FAMILIES, device=device)
     losses: list[Tensor] = []
     gate_history: list[dict[str, Any]] = []
+    task_trait_history: list[dict[str, Any]] = []
     start_time = time.perf_counter()
 
     print(
@@ -1454,33 +1461,78 @@ def train_regime(
         else:
             raise ValueError(f"Unknown training regime: {regime}")
 
+        # Draw one shape per batch so tensors remain dense. Shapes vary from
+        # batch to batch; noise and interaction traits vary independently
+        # across individual target and auxiliary tasks.
+        target_num_features = sample_integer(
+            args.min_num_features, args.num_features, device, data_generator
+        )
+        auxiliary_num_features = sample_integer(
+            args.min_num_features, args.num_features, device, data_generator
+        )
+        target_support_rows = sample_integer(
+            args.min_target_support, args.target_support, device, data_generator
+        )
+        target_query_rows = sample_integer(
+            args.min_target_query, args.target_query, device, data_generator
+        )
+        auxiliary_rows = sample_integer(
+            args.min_auxiliary_rows, args.auxiliary_rows, device, data_generator
+        )
+        auxiliary_support_rows = sample_integer(
+            args.min_auxiliary_support_rows,
+            min(args.auxiliary_support_rows, auxiliary_rows - 1),
+            device,
+            data_generator,
+        )
+
         x_auxiliary, categorical_mask_auxiliary = sample_auxiliary_inputs(
             args.batch_size,
             args.auxiliary_datasets,
-            args.auxiliary_rows,
-            args.num_features,
+            auxiliary_rows,
+            auxiliary_num_features,
             device,
             data_generator,
         )
-        aux_parameters = sample_label_parameters(
-            x_auxiliary, data_generator, args.noise_std
+        auxiliary_noise_std = sample_noise_levels(
+            args.batch_size,
+            args.auxiliary_datasets,
+            args.noise_std_values,
+            device,
+            data_generator,
+        )
+        auxiliary_parameters = sample_label_parameters(
+            x_auxiliary,
+            data_generator,
+            auxiliary_noise_std,
+            interaction_probability=args.interaction_probability,
         )
         y_auxiliary = render_labels(
-            x_auxiliary, auxiliary_family_ids, aux_parameters
+            x_auxiliary, auxiliary_family_ids, auxiliary_parameters
         )
-        x_target, y_support, y_query = sample_target(
+
+        target_noise_std = sample_noise_levels(
+            args.batch_size, 1, args.noise_std_values, device, data_generator
+        )
+        (
+            x_target,
+            y_support,
+            y_query,
+            target_parameters,
+        ) = sample_target(
             target_family_ids,
-            args.target_support,
-            args.target_query,
-            args.num_features,
+            target_support_rows,
+            target_query_rows,
+            target_num_features,
             args.support_range,
             device,
             data_generator,
-            args.noise_std,
+            target_noise_std,
+            interaction_probability=args.interaction_probability,
         )
         categorical_mask_target = torch.zeros(
             args.batch_size,
-            args.num_features,
+            target_num_features,
             dtype=torch.bool,
             device=device,
         )
@@ -1493,6 +1545,7 @@ def train_regime(
             y_support=y_support,
             categorical_mask_target=categorical_mask_target,
             args=args,
+            auxiliary_support_rows=auxiliary_support_rows,
         )
         prediction = model(
             x=x_target,
@@ -1507,7 +1560,12 @@ def train_regime(
         optimizer.step()
         losses.append(loss.detach())
 
-        if step == 1 or step % args.log_interval == 0 or step == args.steps:
+        should_log = (
+            step == 1
+            or step % args.log_interval == 0
+            or step == args.steps
+        )
+        if should_log:
             gates = [float(layer.gate.detach()) for layer in model.auxiliary_attention]
             gate_history.append(
                 {
@@ -1517,10 +1575,40 @@ def train_regime(
                     "pinball_loss": float(loss.detach()),
                 }
             )
+            task_trait_history.append(
+                {
+                    "step": step,
+                    "target_num_features": target_num_features,
+                    "auxiliary_num_features": auxiliary_num_features,
+                    "target_support_rows": target_support_rows,
+                    "target_query_rows": target_query_rows,
+                    "auxiliary_rows": auxiliary_rows,
+                    "auxiliary_support_rows": auxiliary_support_rows,
+                    "target_noise_std": target_parameters["noise_std"][:, 0]
+                    .detach().cpu().tolist(),
+                    "auxiliary_noise_std": auxiliary_parameters["noise_std"]
+                    .detach().cpu().tolist(),
+                    "target_interaction": target_parameters["interaction_enabled"][:, 0]
+                    .detach().cpu().tolist(),
+                    "auxiliary_interaction": auxiliary_parameters["interaction_enabled"]
+                    .detach().cpu().tolist(),
+                    "target_interaction_feature_count": target_parameters[
+                        "interaction_feature_count"
+                    ][:, 0].detach().cpu().tolist(),
+                    "auxiliary_interaction_feature_count": auxiliary_parameters[
+                        "interaction_feature_count"
+                    ].detach().cpu().tolist(),
+                }
+            )
             elapsed = time.perf_counter() - start_time
             print(
                 f"[{regime}] step={step}/{args.steps} "
                 f"pinball_loss={float(loss.detach()):.5f} "
+                f"features=(target:{target_num_features},aux:{auxiliary_num_features}) "
+                f"rows=(target:{target_support_rows}+{target_query_rows},"
+                f"aux:{auxiliary_support_rows}/{auxiliary_rows}) "
+                f"noise=(target:{target_parameters['noise_std'].mean().item():.3g},"
+                f"aux:{auxiliary_parameters['noise_std'].mean().item():.3g}) "
                 f"gates={[round(gate, 4) for gate in gates]} "
                 f"grad_norm={float(gradient_norm.detach()):.3f} elapsed={elapsed:.1f}s",
                 flush=True,
@@ -1531,9 +1619,9 @@ def train_regime(
         clone_adapter_state(model),
         loss_history,
         gate_history,
+        task_trait_history,
         time.perf_counter() - start_time,
     )
-
 
 def _run_metadata(device: torch.device) -> dict[str, Any]:
     """Capture runtime details needed to reproduce a local or Slurm run."""
