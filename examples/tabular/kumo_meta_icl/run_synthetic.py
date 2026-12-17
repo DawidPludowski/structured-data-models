@@ -1693,11 +1693,33 @@ def main() -> None:
             "target_dual",
         ),
     )
-    parser.add_argument("--target-support", type=int, default=6)
+    parser.add_argument("--target-support", type=int, default=12)
+    parser.add_argument("--min-target-support", type=int, default=None)
     parser.add_argument("--target-query", type=int, default=64)
-    parser.add_argument("--num-features", type=int, default=4)
+    parser.add_argument("--min-target-query", type=int, default=None)
+    parser.add_argument(
+        "--num-features", type=int, default=8,
+        help="Maximum number of numerical features; the actual count is sampled per batch.",
+    )
+    parser.add_argument("--min-num-features", type=int, default=1)
+    parser.add_argument("--min-auxiliary-rows", type=int, default=None)
+    parser.add_argument("--min-auxiliary-support-rows", type=int, default=None)
+    parser.add_argument("--min-auxiliary-rows", type=int, default=None)
     parser.add_argument("--support-range", type=float, default=0.2)
-    parser.add_argument("--noise-std", type=float, default=0.01)
+    parser.add_argument(
+        "--noise-std-values",
+        nargs="+",
+        type=float,
+        default=(0.0, 0.01, 0.05, 0.1),
+        help="Discrete observation-noise levels sampled independently per task.",
+    )
+    parser.add_argument(
+        "--noise-std",
+        type=float,
+        default=None,
+        help="Legacy override: use one fixed noise level instead of --noise-std-values.",
+    )
+    parser.add_argument("--interaction-probability", type=float, default=0.5)
     parser.add_argument("--eval-episodes", type=int, default=128)
     parser.add_argument("--token-audit-episodes", type=int, default=16)
     parser.add_argument("--bootstrap-replicates", type=int, default=1000)
@@ -1718,6 +1740,20 @@ def main() -> None:
         "--output", type=Path, default=Path("kumo-meta-icl-results.pt")
     )
     args = parser.parse_args()
+    # Existing maximum-count arguments remain usable; the corresponding
+    # minimums default to conservative ranges and are clamped for smoke runs.
+    if args.min_target_support is None:
+        args.min_target_support = min(args.target_support, 4)
+    if args.min_target_query is None:
+        args.min_target_query = min(args.target_query, 32)
+    if args.min_auxiliary_rows is None:
+        args.min_auxiliary_rows = min(args.auxiliary_rows, 32)
+    if args.min_auxiliary_support_rows is None:
+        args.min_auxiliary_support_rows = min(args.auxiliary_support_rows, 8)
+    if args.noise_std is not None:
+        args.noise_std_values = (args.noise_std,)
+    else:
+        args.noise_std_values = tuple(args.noise_std_values)
 
     if args.batch_size < 2:
         parser.error("--batch-size must be at least 2")
@@ -1727,18 +1763,43 @@ def main() -> None:
         parser.error("--eval-episodes must be >= batch-size and divisible by it")
     if args.token_audit_episodes < 0 or args.token_audit_episodes > args.eval_episodes:
         parser.error("--token-audit-episodes must be between 0 and eval-episodes")
-    if args.target_support < 2 or args.target_query < 1:
-        parser.error("--target-support must be >= 2 and target-query >= 1")
-    if args.auxiliary_support_rows < 2 or args.auxiliary_support_rows >= args.auxiliary_rows:
+    if (
+        args.min_target_support < 2
+        or args.min_target_support > args.target_support
+        or args.target_query < 1
+        or args.min_target_query < 1
+        or args.min_target_query > args.target_query
+    ):
         parser.error(
-            "--auxiliary-support-rows must be >= 2 and smaller than --auxiliary-rows"
+            "Require 2 <= min-target-support <= target-support and "
+            "1 <= min-target-query <= target-query"
+        )
+    if (
+        args.auxiliary_support_rows < 2
+        or args.auxiliary_support_rows >= args.auxiliary_rows
+        or args.min_auxiliary_support_rows < 2
+        or args.min_auxiliary_support_rows > args.auxiliary_support_rows
+        or args.min_auxiliary_rows <= args.min_auxiliary_support_rows
+        or args.min_auxiliary_rows > args.auxiliary_rows
+    ):
+        parser.error(
+            "Require 2 <= min-auxiliary-support-rows <= auxiliary-support-rows, "
+            "min-auxiliary-rows > min-auxiliary-support-rows, and "
+            "auxiliary-rows > auxiliary-support-rows"
         )
     if not args.decoder_variants or len(set(args.decoder_variants)) != len(args.decoder_variants):
         parser.error("--decoder-variants must contain unique variants")
     if not 0 < args.support_range < 1:
         parser.error("--support-range must be between 0 and 1")
-    if args.num_features < 1:
-        parser.error("--num-features must be positive")
+    if (
+        args.min_num_features < 1
+        or args.num_features < args.min_num_features
+    ):
+        parser.error("Require 1 <= min-num-features <= num-features")
+    if not args.noise_std_values or any(value < 0 for value in args.noise_std_values):
+        parser.error("--noise-std-values must contain non-negative values")
+    if not 0.0 <= args.interaction_probability <= 1.0:
+        parser.error("--interaction-probability must be between 0 and 1")
     if args.steps < 1 or args.log_interval < 1 or args.eval_log_interval < 1:
         parser.error("--steps and log intervals must be positive")
     if args.bootstrap_replicates < 0:
@@ -1833,7 +1894,13 @@ def main() -> None:
 
         variant_experiments: dict[str, dict[str, Any]] = {}
         for regime in args.regimes:
-            adapter_state, training_losses, gate_history, training_seconds = train_regime(
+            (
+                adapter_state,
+                training_losses,
+                gate_history,
+                training_task_traits,
+                training_seconds,
+            ) = train_regime(
                 model,
                 args,
                 device,
@@ -1860,6 +1927,7 @@ def main() -> None:
                 "token_audit_after": tokens_after,
                 "training_losses": training_losses,
                 "gate_history": gate_history,
+                "training_task_traits": training_task_traits,
                 "training_seconds": training_seconds,
                 "evaluation_seconds": evaluation_seconds,
                 "dataset_decoder": adapter_state["dataset_decoder"],
@@ -1904,6 +1972,10 @@ def main() -> None:
         "held_out_families": [FAMILY_NAMES[family] for family in HELD_OUT_FAMILIES],
         "family_offset": {FAMILY_NAMES[SHIFTED_FAMILY]: SHIFTED_OFFSET},
         "auxiliary_flows": list(FLOW_NAMES),
+        "evaluation_task_traits": {
+            family_name: [batch["task_traits"] for batch in batches]
+            for family_name, batches in evaluation_data.items()
+        },
         "decoder_token_types": token_type_names_by_variant,
         "metrics_before_by_decoder_variant": metrics_before_by_variant,
         "token_geometry_before_by_decoder_variant": token_geometry_before_by_variant,
@@ -1939,6 +2011,7 @@ def main() -> None:
                 "token_geometry_after": result["token_geometry_after"],
                 "training_losses": result["training_losses"],
                 "gate_history": result["gate_history"],
+                "training_task_traits": result["training_task_traits"],
                 "training_seconds": result["training_seconds"],
                 "evaluation_seconds": result["evaluation_seconds"],
             }
