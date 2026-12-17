@@ -1777,7 +1777,7 @@ def main() -> None:
     parser.add_argument("--min-target-query", type=int, default=None)
     parser.add_argument(
         "--num-features", type=int, default=8,
-        help="Maximum number of numerical features; the actual count is sampled per batch.",
+        help="Maximum numerical feature width; each task samples its own logical feature count.",
     )
     parser.add_argument("--min-num-features", type=int, default=1)
     parser.add_argument("--min-auxiliary-rows", type=int, default=None)
