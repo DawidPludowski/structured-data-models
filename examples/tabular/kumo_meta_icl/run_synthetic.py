@@ -1641,6 +1641,35 @@ def train_regime(
         optimizer.step()
         losses.append(loss.detach())
 
+        # Retain task traits for every optimizer step, not only progress logs.
+        task_trait_history.append(
+            {
+                "step": step,
+                "target_family_id": target_family_ids.detach().cpu().tolist(),
+                "auxiliary_family_id": auxiliary_family_ids.detach().cpu().tolist(),
+                "target_num_features": target_num_columns.detach().cpu().tolist(),
+                "auxiliary_num_features": auxiliary_num_columns.detach().cpu().tolist(),
+                "target_support_rows": target_support_rows,
+                "target_query_rows": target_query_rows,
+                "auxiliary_rows": auxiliary_rows,
+                "auxiliary_support_rows": auxiliary_support_rows,
+                "target_noise_std": target_parameters["noise_std"][:, 0]
+                .detach().cpu().tolist(),
+                "auxiliary_noise_std": auxiliary_parameters["noise_std"]
+                .detach().cpu().tolist(),
+                "target_interaction": target_parameters["interaction_enabled"][:, 0]
+                .detach().cpu().tolist(),
+                "auxiliary_interaction": auxiliary_parameters["interaction_enabled"]
+                .detach().cpu().tolist(),
+                "target_interaction_feature_count": target_parameters[
+                    "interaction_feature_count"
+                ][:, 0].detach().cpu().tolist(),
+                "auxiliary_interaction_feature_count": auxiliary_parameters[
+                    "interaction_feature_count"
+                ].detach().cpu().tolist(),
+            }
+        )
+
         should_log = (
             step == 1
             or step % args.log_interval == 0
@@ -1654,33 +1683,6 @@ def train_regime(
                     "gates": gates,
                     "gradient_norm": float(gradient_norm.detach()),
                     "pinball_loss": float(loss.detach()),
-                }
-            )
-            task_trait_history.append(
-                {
-                    "step": step,
-                    "target_family_id": target_family_ids.detach().cpu().tolist(),
-                    "auxiliary_family_id": auxiliary_family_ids.detach().cpu().tolist(),
-                    "target_num_features": target_num_columns.detach().cpu().tolist(),
-                    "auxiliary_num_features": auxiliary_num_columns.detach().cpu().tolist(),
-                    "target_support_rows": target_support_rows,
-                    "target_query_rows": target_query_rows,
-                    "auxiliary_rows": auxiliary_rows,
-                    "auxiliary_support_rows": auxiliary_support_rows,
-                    "target_noise_std": target_parameters["noise_std"][:, 0]
-                    .detach().cpu().tolist(),
-                    "auxiliary_noise_std": auxiliary_parameters["noise_std"]
-                    .detach().cpu().tolist(),
-                    "target_interaction": target_parameters["interaction_enabled"][:, 0]
-                    .detach().cpu().tolist(),
-                    "auxiliary_interaction": auxiliary_parameters["interaction_enabled"]
-                    .detach().cpu().tolist(),
-                    "target_interaction_feature_count": target_parameters[
-                        "interaction_feature_count"
-                    ][:, 0].detach().cpu().tolist(),
-                    "auxiliary_interaction_feature_count": auxiliary_parameters[
-                        "interaction_feature_count"
-                    ].detach().cpu().tolist(),
                 }
             )
             elapsed = time.perf_counter() - start_time
