@@ -1704,7 +1704,6 @@ def main() -> None:
     parser.add_argument("--min-num-features", type=int, default=1)
     parser.add_argument("--min-auxiliary-rows", type=int, default=None)
     parser.add_argument("--min-auxiliary-support-rows", type=int, default=None)
-    parser.add_argument("--min-auxiliary-rows", type=int, default=None)
     parser.add_argument("--support-range", type=float, default=0.2)
     parser.add_argument(
         "--noise-std-values",
