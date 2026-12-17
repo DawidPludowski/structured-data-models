@@ -56,9 +56,10 @@ def sample_inputs(
     high: float,
     device: torch.device,
     generator: torch.Generator,
+    num_columns: Tensor | None = None,
 ) -> Tensor:
-    """Sample inputs with shape ``[B, N, R, D]``."""
-    return low + (high - low) * torch.rand(
+    """Sample padded inputs with shape ``[B, N, R, D_max]``."""
+    x = low + (high - low) * torch.rand(
         batch_size,
         num_datasets,
         num_rows,
@@ -66,6 +67,13 @@ def sample_inputs(
         device=device,
         generator=generator,
     )
+    if num_columns is not None:
+        feature_mask = (
+            torch.arange(num_features, device=device)[None, None, None, :]
+            < num_columns[:, :, None, None]
+        )
+        x = x.masked_fill(~feature_mask, 0.0)
+    return x
 
 
 def family_basis(x: Tensor, family_ids: Tensor) -> Tensor:
@@ -107,6 +115,24 @@ def sample_integer(
     )
 
 
+def sample_feature_counts(
+    batch_size: int,
+    num_datasets: int,
+    min_num_features: int,
+    max_num_features: int,
+    device: torch.device,
+    generator: torch.Generator,
+) -> Tensor:
+    """Sample independent logical feature counts for target/auxiliary tasks."""
+    return torch.randint(
+        min_num_features,
+        max_num_features + 1,
+        (batch_size, num_datasets),
+        device=device,
+        generator=generator,
+    )
+
+
 def sample_noise_levels(
     batch_size: int,
     num_datasets: int,
@@ -130,6 +156,7 @@ def sample_label_parameters(
     generator: torch.Generator,
     noise_std: float | Tensor,
     interaction_probability: float = 0.0,
+    num_columns: Tensor | None = None,
 ) -> dict[str, Tensor]:
     """Sample coefficients and task traits for a batch of synthetic tasks.
 
@@ -138,6 +165,20 @@ def sample_label_parameters(
     an alternative task construction, not an additional function family.
     """
     batch_size, num_datasets, num_rows, num_features = x.shape
+    if num_columns is None:
+        num_columns = torch.full(
+            (batch_size, num_datasets),
+            num_features,
+            device=x.device,
+            dtype=torch.long,
+        )
+    else:
+        num_columns = num_columns.to(device=x.device, dtype=torch.long)
+    if num_columns.shape != (batch_size, num_datasets):
+        raise ValueError(
+            "num_columns tensor must have shape "
+            f"[{batch_size}, {num_datasets}], got {tuple(num_columns.shape)}"
+        )
     if isinstance(noise_std, Tensor):
         noise_levels = noise_std.to(device=x.device, dtype=torch.float32)
         if noise_levels.shape != (batch_size, num_datasets):
@@ -161,41 +202,38 @@ def sample_label_parameters(
             generator=generator,
         )
         < interaction_probability
-    ) & (num_features >= 2)
+    ) & (num_columns >= 2)
 
-    if num_features >= 2:
-        interaction_counts = torch.randint(
-            2,
-            num_features + 1,
-            (batch_size, num_datasets),
+    candidate_counts = 2 + torch.floor(
+        torch.rand(
+            batch_size,
+            num_datasets,
             device=x.device,
             generator=generator,
         )
-        feature_order = torch.rand(
-            batch_size,
-            num_datasets,
-            num_features,
-            device=x.device,
-            generator=generator,
-        ).argsort(dim=-1)
-        feature_ranks = feature_order.argsort(dim=-1)
-        interaction_counts = torch.where(
-            interaction_enabled,
-            interaction_counts,
-            torch.zeros_like(interaction_counts),
-        )
-        interaction_mask = feature_ranks < interaction_counts[..., None]
-    else:
-        interaction_counts = torch.zeros(
-            batch_size, num_datasets, device=x.device, dtype=torch.long
-        )
-        interaction_mask = torch.zeros(
-            batch_size,
-            num_datasets,
-            num_features,
-            device=x.device,
-            dtype=torch.bool,
-        )
+        * (num_columns - 1).clamp_min(1)
+    ).to(torch.long)
+    interaction_counts = torch.where(
+        interaction_enabled,
+        candidate_counts,
+        torch.zeros_like(candidate_counts),
+    )
+    valid_feature_mask = (
+        torch.arange(num_features, device=x.device)[None, None, :]
+        < num_columns[..., None]
+    )
+    feature_scores = torch.rand(
+        batch_size,
+        num_datasets,
+        num_features,
+        device=x.device,
+        generator=generator,
+    ).masked_fill(~valid_feature_mask, 2.0)
+    feature_ranks = feature_scores.argsort(dim=-1).argsort(dim=-1)
+    interaction_mask = (
+        (feature_ranks < interaction_counts[..., None])
+        & valid_feature_mask
+    )
 
     return {
         "coefficients": 0.6
@@ -223,6 +261,7 @@ def sample_label_parameters(
             generator=generator,
         ),
         "noise_std": noise_levels,
+        "num_columns": num_columns,
         "interaction_enabled": interaction_enabled,
         "interaction_feature_count": interaction_counts,
         "interaction_mask": interaction_mask,
@@ -264,6 +303,9 @@ def render_labels(
     interaction = family_basis(
         interaction_projection.unsqueeze(-1), family_ids
     ).squeeze(-1)
+    additive = additive / (
+        parameters["num_columns"][:, :, None].to(x.dtype).sqrt()
+    )
     y = torch.where(
         parameters["interaction_enabled"][..., None],
         interaction,
@@ -283,16 +325,19 @@ def sample_target(
     generator: torch.Generator,
     noise_std: float | Tensor,
     interaction_probability: float = 0.0,
+    num_columns: Tensor | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, dict[str, Tensor]]:
     """Sample a target with narrow support and full-domain queries, without per-task centering."""
     batch_size = family_ids.numel()
     x_support = sample_inputs(
         batch_size, 1, support_rows, num_features,
         -support_range, support_range, device, generator,
+        None if num_columns is None else num_columns[:, None],
     )
     x_query = sample_inputs(
         batch_size, 1, query_rows, num_features,
         -1.0, 1.0, device, generator,
+        None if num_columns is None else num_columns[:, None],
     )
     x = torch.cat([x_support, x_query], dim=2)
     parameters = sample_label_parameters(
@@ -300,6 +345,7 @@ def sample_target(
         generator,
         noise_std,
         interaction_probability=interaction_probability,
+        num_columns=None if num_columns is None else num_columns[:, None],
     )
     y = render_labels(x, family_ids, parameters).squeeze(1)
     return (
@@ -317,11 +363,12 @@ def sample_auxiliary_inputs(
     num_features: int,
     device: torch.device,
     generator: torch.Generator,
+    num_columns: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
-    """Sample full-domain auxiliary inputs and their numerical-column mask."""
+    """Sample padded full-domain auxiliary inputs and their numerical-column mask."""
     x_auxiliary = sample_inputs(
         batch_size, num_auxiliary, auxiliary_rows, num_features,
-        -1.0, 1.0, device, generator,
+        -1.0, 1.0, device, generator, num_columns,
     )
     categorical_mask = torch.zeros(
         batch_size,
