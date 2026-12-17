@@ -907,6 +907,7 @@ def encode_auxiliary_memory(
     y_support: Tensor,
     categorical_mask_target: Tensor,
     args: argparse.Namespace,
+    auxiliary_support_rows: int | None = None,
 ) -> Tensor:
     """Encode auxiliary datasets with the selected support/query convention."""
     batch_size, num_datasets, num_rows, _ = x_aux.shape
@@ -915,7 +916,11 @@ def encode_auxiliary_memory(
         y_observed = y_aux
         support_rows = num_rows
     else:
-        support_rows = args.auxiliary_support_rows
+        support_rows = (
+            args.auxiliary_support_rows
+            if auxiliary_support_rows is None
+            else auxiliary_support_rows
+        )
         y_observed = y_aux[..., :support_rows]
 
     row_lengths = torch.full(
@@ -990,7 +995,9 @@ def evaluate_family(
         x_target = batch["x_target"]
         y_support = batch["y_support"]
         y_query = batch["y_query"]
-        x_query = x_target[:, args.target_support :]
+        target_support_rows = batch["target_support_rows"]
+        auxiliary_support_rows = batch["auxiliary_support_rows"]
+        x_query = x_target[:, target_support_rows:]
         categorical_mask_target = batch["categorical_mask_target"]
 
         baseline_quantiles = model.backbone(
@@ -1010,6 +1017,7 @@ def evaluate_family(
                 y_support=y_support,
                 categorical_mask_target=categorical_mask_target,
                 args=args,
+                auxiliary_support_rows=auxiliary_support_rows,
             )
             if phase_label == "before":
                 # All auxiliary gates are still exactly zero before training.
@@ -1043,10 +1051,25 @@ def evaluate_family(
                 token_parts[flow_name]["target_family_ids"].append(
                     torch.full((take,), target_family, dtype=torch.long)
                 )
-                token_parts[flow_name]["x_aux"].append(
-                    batch["x_aux"][:take].detach().cpu()
+                x_aux_audit = F.pad(
+                    batch["x_aux"],
+                    (
+                        0,
+                        args.num_features - batch["x_aux"].size(-1),
+                        0,
+                        args.auxiliary_rows - batch["x_aux"].size(-2),
+                    ),
                 )
-                token_parts[flow_name]["y_aux"].append(y_aux[:take].detach().cpu())
+                y_aux_audit = F.pad(
+                    y_aux,
+                    (0, args.auxiliary_rows - y_aux.size(-1)),
+                )
+                token_parts[flow_name]["x_aux"].append(
+                    x_aux_audit[:take].detach().cpu()
+                )
+                token_parts[flow_name]["y_aux"].append(
+                    y_aux_audit[:take].detach().cpu()
+                )
 
         support_mean = y_support.mean(dim=-1, keepdim=True).expand_as(y_query)
         median_predictions: dict[str, Tensor] = {
