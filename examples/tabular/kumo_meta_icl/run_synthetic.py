@@ -292,7 +292,7 @@ def render_labels(
     )[..., None]
     additive = (
         basis * parameters["coefficients"][:, :, None, :]
-    ).sum(dim=-1) / x.size(-1) ** 0.5
+    ).sum(dim=-1)
 
     interaction_count = parameters["interaction_feature_count"].clamp_min(1)
     interaction_projection = (
@@ -1525,14 +1525,15 @@ def train_regime(
         else:
             raise ValueError(f"Unknown training regime: {regime}")
 
-        # Draw one shape per batch so tensors remain dense. Shapes vary from
-        # batch to batch; noise and interaction traits vary independently
-        # across individual target and auxiliary tasks.
-        target_num_features = sample_integer(
-            args.min_num_features, args.num_features, device, data_generator
-        )
-        auxiliary_num_features = sample_integer(
-            args.min_num_features, args.num_features, device, data_generator
+        # Use fixed padded feature width but vary the logical feature count
+        # independently for every target and auxiliary task.
+        target_num_columns = sample_feature_counts(
+            args.batch_size, 1, args.min_num_features, args.num_features,
+            device, data_generator,
+        ).squeeze(1)
+        auxiliary_num_columns = sample_feature_counts(
+            args.batch_size, args.auxiliary_datasets,
+            args.min_num_features, args.num_features, device, data_generator,
         )
         target_support_rows = sample_integer(
             args.min_target_support, args.target_support, device, data_generator
@@ -1554,9 +1555,10 @@ def train_regime(
             args.batch_size,
             args.auxiliary_datasets,
             auxiliary_rows,
-            auxiliary_num_features,
+            args.num_features,
             device,
             data_generator,
+            auxiliary_num_columns,
         )
         auxiliary_noise_std = sample_noise_levels(
             args.batch_size,
@@ -1570,6 +1572,7 @@ def train_regime(
             data_generator,
             auxiliary_noise_std,
             interaction_probability=args.interaction_probability,
+            num_columns=auxiliary_num_columns,
         )
         y_auxiliary = render_labels(
             x_auxiliary, auxiliary_family_ids, auxiliary_parameters
@@ -1587,16 +1590,17 @@ def train_regime(
             target_family_ids,
             target_support_rows,
             target_query_rows,
-            target_num_features,
+            args.num_features,
             args.support_range,
             device,
             data_generator,
             target_noise_std,
             interaction_probability=args.interaction_probability,
+            num_columns=target_num_columns,
         )
         categorical_mask_target = torch.zeros(
             args.batch_size,
-            target_num_features,
+            args.num_features,
             dtype=torch.bool,
             device=device,
         )
@@ -1610,12 +1614,15 @@ def train_regime(
             categorical_mask_target=categorical_mask_target,
             args=args,
             auxiliary_support_rows=auxiliary_support_rows,
+            num_columns_aux=auxiliary_num_columns,
+            num_columns_target=target_num_columns,
         )
         prediction = model(
             x=x_target,
             y=y_support,
             categorical_mask=categorical_mask_target,
             auxiliary_memory=memory,
+            num_columns=target_num_columns,
         )
         loss = pinball_loss(prediction, y_query)
         optimizer.zero_grad(set_to_none=True)
@@ -1642,8 +1649,8 @@ def train_regime(
             task_trait_history.append(
                 {
                     "step": step,
-                    "target_num_features": target_num_features,
-                    "auxiliary_num_features": auxiliary_num_features,
+                    "target_num_features": target_num_columns.detach().cpu().tolist(),
+                    "auxiliary_num_features": auxiliary_num_columns.detach().cpu().tolist(),
                     "target_support_rows": target_support_rows,
                     "target_query_rows": target_query_rows,
                     "auxiliary_rows": auxiliary_rows,
@@ -1668,7 +1675,8 @@ def train_regime(
             print(
                 f"[{regime}] step={step}/{args.steps} "
                 f"pinball_loss={float(loss.detach()):.5f} "
-                f"features=(target:{target_num_features},aux:{auxiliary_num_features}) "
+                f"features=(target:{target_num_columns.float().mean().item():.1f},"
+                f"aux:{auxiliary_num_columns.float().mean().item():.1f}) "
                 f"rows=(target:{target_support_rows}+{target_query_rows},"
                 f"aux:{auxiliary_support_rows}/{auxiliary_rows}) "
                 f"noise=(target:{target_parameters['noise_std'].mean().item():.3g},"
