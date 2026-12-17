@@ -281,8 +281,9 @@ def sample_target(
     support_range: float,
     device: torch.device,
     generator: torch.Generator,
-    noise_std: float,
-) -> tuple[Tensor, Tensor, Tensor]:
+    noise_std: float | Tensor,
+    interaction_probability: float = 0.0,
+) -> tuple[Tensor, Tensor, Tensor, dict[str, Tensor]]:
     """Sample a target with narrow support and full-domain queries, without per-task centering."""
     batch_size = family_ids.numel()
     x_support = sample_inputs(
@@ -294,9 +295,19 @@ def sample_target(
         -1.0, 1.0, device, generator,
     )
     x = torch.cat([x_support, x_query], dim=2)
-    parameters = sample_label_parameters(x, generator, noise_std)
+    parameters = sample_label_parameters(
+        x,
+        generator,
+        noise_std,
+        interaction_probability=interaction_probability,
+    )
     y = render_labels(x, family_ids, parameters).squeeze(1)
-    return x.squeeze(1), y[:, :support_rows], y[:, support_rows:]
+    return (
+        x.squeeze(1),
+        y[:, :support_rows],
+        y[:, support_rows:],
+        parameters,
+    )
 
 
 def sample_auxiliary_inputs(
@@ -384,7 +395,7 @@ def build_evaluation_data(
     args: argparse.Namespace,
     device: torch.device,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Build fixed, paired evaluation episodes shared by every training arm."""
+    """Build paired evaluation episodes with recorded task-level traits."""
     suite: dict[str, list[dict[str, Any]]] = {}
     for family_index, target_family in enumerate((*TRAIN_FAMILIES, *HELD_OUT_FAMILIES)):
         generator = torch.Generator(device=device).manual_seed(
@@ -397,15 +408,49 @@ def build_evaluation_data(
         batches: list[dict[str, Any]] = []
 
         for _ in range(args.eval_episodes // args.batch_size):
-            x_aux, categorical_mask_aux = sample_auxiliary_inputs(
-                args.batch_size,
-                args.auxiliary_datasets,
-                args.auxiliary_rows,
-                args.num_features,
+            target_num_features = sample_integer(
+                args.min_num_features, args.num_features, device, generator
+            )
+            auxiliary_num_features = sample_integer(
+                args.min_num_features, args.num_features, device, generator
+            )
+            target_support_rows = sample_integer(
+                args.min_target_support, args.target_support, device, generator
+            )
+            target_query_rows = sample_integer(
+                args.min_target_query, args.target_query, device, generator
+            )
+            auxiliary_rows = sample_integer(
+                args.min_auxiliary_rows, args.auxiliary_rows, device, generator
+            )
+            auxiliary_support_rows = sample_integer(
+                args.min_auxiliary_support_rows,
+                min(args.auxiliary_support_rows, auxiliary_rows - 1),
                 device,
                 generator,
             )
-            aux_parameters = sample_label_parameters(x_aux, generator, args.noise_std)
+
+            x_aux, categorical_mask_aux = sample_auxiliary_inputs(
+                args.batch_size,
+                args.auxiliary_datasets,
+                auxiliary_rows,
+                auxiliary_num_features,
+                device,
+                generator,
+            )
+            aux_noise_std = sample_noise_levels(
+                args.batch_size,
+                args.auxiliary_datasets,
+                args.noise_std_values,
+                device,
+                generator,
+            )
+            aux_parameters = sample_label_parameters(
+                x_aux,
+                generator,
+                aux_noise_std,
+                interaction_probability=args.interaction_probability,
+            )
             matched_ids = target_ids[:, None].expand(-1, args.auxiliary_datasets)
             unrelated_candidates = torch.tensor(
                 other_families, device=device, dtype=torch.long
@@ -430,7 +475,7 @@ def build_evaluation_data(
             shuffled_order = torch.rand(
                 args.batch_size,
                 args.auxiliary_datasets,
-                args.auxiliary_rows,
+                auxiliary_rows,
                 device=device,
                 generator=generator,
             ).argsort(dim=-1)
@@ -451,22 +496,57 @@ def build_evaluation_data(
                 "shuffled": matched_ids,
             }
 
-            x_target, y_support, y_query = sample_target(
+            target_noise_std = sample_noise_levels(
+                args.batch_size, 1, args.noise_std_values, device, generator
+            )
+            (
+                x_target,
+                y_support,
+                y_query,
+                target_parameters,
+            ) = sample_target(
                 target_ids,
-                args.target_support,
-                args.target_query,
-                args.num_features,
+                target_support_rows,
+                target_query_rows,
+                target_num_features,
                 args.support_range,
                 device,
                 generator,
-                args.noise_std,
+                target_noise_std,
+                interaction_probability=args.interaction_probability,
             )
             categorical_mask_target = torch.zeros(
                 args.batch_size,
-                args.num_features,
+                target_num_features,
                 dtype=torch.bool,
                 device=device,
             )
+            trait_metadata = {
+                "target": {
+                    "family": FAMILY_NAMES[target_family],
+                    "num_features": target_num_features,
+                    "support_rows": target_support_rows,
+                    "query_rows": target_query_rows,
+                    "noise_std": target_parameters["noise_std"][:, 0]
+                    .detach().cpu().tolist(),
+                    "interaction": target_parameters["interaction_enabled"][:, 0]
+                    .detach().cpu().tolist(),
+                    "interaction_feature_count": target_parameters[
+                        "interaction_feature_count"
+                    ][:, 0].detach().cpu().tolist(),
+                },
+                "auxiliary": {
+                    "num_features": auxiliary_num_features,
+                    "total_rows": auxiliary_rows,
+                    "support_rows": auxiliary_support_rows,
+                    "noise_std": aux_parameters["noise_std"].detach().cpu().tolist(),
+                    "interaction": aux_parameters["interaction_enabled"]
+                    .detach().cpu().tolist(),
+                    "interaction_feature_count": aux_parameters[
+                        "interaction_feature_count"
+                    ].detach().cpu().tolist(),
+                },
+            }
             batches.append(
                 {
                     "x_aux": x_aux,
@@ -477,11 +557,15 @@ def build_evaluation_data(
                     "y_support": y_support,
                     "y_query": y_query,
                     "categorical_mask_target": categorical_mask_target,
+                    "target_support_rows": target_support_rows,
+                    "target_query_rows": target_query_rows,
+                    "auxiliary_rows": auxiliary_rows,
+                    "auxiliary_support_rows": auxiliary_support_rows,
+                    "task_traits": trait_metadata,
                 }
             )
         suite[FAMILY_NAMES[target_family]] = batches
     return suite
-
 
 def _bootstrap_mean_ci(
     values: list[float],
