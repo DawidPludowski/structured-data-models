@@ -117,6 +117,8 @@ loads Kumo only once. The array has 35 tasks and limits concurrency to two.
 The script contains its own default settings; no `sbatch --export` argument is
 required. Adjust the settings and resource directives in the script for the
 cluster before submission.
+It writes to `runs/kumo_meta_icl_rich_traits/` and refuses to overwrite an existing
+`.pt` checkpoint or matching `.json` summary.
 
 ```bash
 mkdir -p logs runs/kumo_meta_icl_rich_traits
