@@ -1064,7 +1064,7 @@ def evaluate_family(
         x_query = x_target[:, target_support_rows:]
         categorical_mask_target = batch["categorical_mask_target"]
 
-        baseline_quantiles = model.backbone(
+        baseline_quantiles = model.backbone.forward_train(
             x=x_target,
             y=y_support,
             categorical_mask=categorical_mask_target,
