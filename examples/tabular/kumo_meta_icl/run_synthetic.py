@@ -455,11 +455,13 @@ def build_evaluation_data(
         batches: list[dict[str, Any]] = []
 
         for _ in range(args.eval_episodes // args.batch_size):
-            target_num_features = sample_integer(
-                args.min_num_features, args.num_features, device, generator
-            )
-            auxiliary_num_features = sample_integer(
-                args.min_num_features, args.num_features, device, generator
+            target_num_columns = sample_feature_counts(
+                args.batch_size, 1, args.min_num_features, args.num_features,
+                device, generator,
+            ).squeeze(1)
+            auxiliary_num_columns = sample_feature_counts(
+                args.batch_size, args.auxiliary_datasets,
+                args.min_num_features, args.num_features, device, generator,
             )
             target_support_rows = sample_integer(
                 args.min_target_support, args.target_support, device, generator
@@ -481,9 +483,10 @@ def build_evaluation_data(
                 args.batch_size,
                 args.auxiliary_datasets,
                 auxiliary_rows,
-                auxiliary_num_features,
+                args.num_features,
                 device,
                 generator,
+                auxiliary_num_columns,
             )
             aux_noise_std = sample_noise_levels(
                 args.batch_size,
@@ -497,6 +500,7 @@ def build_evaluation_data(
                 generator,
                 aux_noise_std,
                 interaction_probability=args.interaction_probability,
+                num_columns=auxiliary_num_columns,
             )
             matched_ids = target_ids[:, None].expand(-1, args.auxiliary_datasets)
             unrelated_candidates = torch.tensor(
@@ -555,23 +559,24 @@ def build_evaluation_data(
                 target_ids,
                 target_support_rows,
                 target_query_rows,
-                target_num_features,
+                args.num_features,
                 args.support_range,
                 device,
                 generator,
                 target_noise_std,
                 interaction_probability=args.interaction_probability,
+                num_columns=target_num_columns,
             )
             categorical_mask_target = torch.zeros(
                 args.batch_size,
-                target_num_features,
+                args.num_features,
                 dtype=torch.bool,
                 device=device,
             )
             trait_metadata = {
                 "target": {
                     "family": FAMILY_NAMES[target_family],
-                    "num_features": target_num_features,
+                    "num_features": target_num_columns.detach().cpu().tolist(),
                     "support_rows": target_support_rows,
                     "query_rows": target_query_rows,
                     "noise_std": target_parameters["noise_std"][:, 0]
@@ -583,7 +588,7 @@ def build_evaluation_data(
                     ][:, 0].detach().cpu().tolist(),
                 },
                 "auxiliary": {
-                    "num_features": auxiliary_num_features,
+                    "num_features": auxiliary_num_columns.detach().cpu().tolist(),
                     "total_rows": auxiliary_rows,
                     "support_rows": auxiliary_support_rows,
                     "noise_std": aux_parameters["noise_std"].detach().cpu().tolist(),
