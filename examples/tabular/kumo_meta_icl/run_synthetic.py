@@ -1638,12 +1638,15 @@ def evaluate_suite(
     results: dict[str, dict[str, dict[str, Any]]] = {}
     token_audit: dict[str, Any] = {}
     for family_index, (family_name, batches) in enumerate(evaluation_data.items()):
+        base_family_name, rho_label = family_name.split("__rho_", maxsplit=1)
         family_id = next(
-            identifier for identifier, name in FAMILY_NAMES.items() if name == family_name
+            identifier
+            for identifier, name in FAMILY_NAMES.items()
+            if name == base_family_name
         )
         print(
-            f"[{phase_label}] evaluating target family {family_name} "
-            f"({len(batches) * args.batch_size} episodes)",
+            f"[{phase_label}] evaluating target family {base_family_name} "
+            f"at rho={rho_label} ({len(batches) * args.batch_size} episodes)",
             flush=True,
         )
         family_metrics, family_tokens = evaluate_family(
