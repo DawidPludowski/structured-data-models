@@ -3,7 +3,9 @@ import torch
 from torch import Tensor, nn
 
 from examples.tabular.kumo_meta_icl.run_synthetic import (
+    apply_shared_task_latents,
     render_labels,
+    sample_episode_latents,
     sample_feature_counts,
     sample_label_parameters,
 )
@@ -236,3 +238,51 @@ def test_sample_feature_counts_respects_requested_range() -> None:
     assert counts.shape == (8, 6)
     assert counts.min() >= 1
     assert counts.max() <= 7
+
+
+
+def test_hierarchical_coefficients_follow_requested_correlation() -> None:
+    generator = torch.Generator(device="cpu").manual_seed(41)
+    x = torch.randn(4, 3, 9, 2)
+    private = sample_label_parameters(
+        x,
+        generator,
+        0.0,
+        interaction_probability=0.0,
+    )
+    shared = sample_episode_latents(4, 2, torch.device("cpu"), generator)
+
+    independent = apply_shared_task_latents(
+        private, shared, torch.zeros(4, 3)
+    )
+    torch.testing.assert_close(
+        independent["coefficients"], independent["private_coefficients"]
+    )
+
+    fully_shared = apply_shared_task_latents(
+        private, shared, torch.ones(4, 3)
+    )
+    expected_shared = shared["coefficients"].expand(4, 3, 2)
+    torch.testing.assert_close(fully_shared["coefficients"], expected_shared)
+    torch.testing.assert_close(
+        fully_shared["intercept_noise"],
+        shared["intercept_noise"].expand(4, 3, 1),
+    )
+
+    rho = torch.full((4, 3), 0.5)
+    partially_shared = apply_shared_task_latents(private, shared, rho)
+    expected = (
+        rho.sqrt()[..., None] * shared["coefficients"].expand(4, 3, 2)
+        + (1.0 - rho).sqrt()[..., None] * private["private_coefficients"]
+    )
+    torch.testing.assert_close(partially_shared["coefficients"], expected)
+
+
+def test_hierarchical_task_parameters_reject_invalid_rho() -> None:
+    generator = torch.Generator(device="cpu").manual_seed(43)
+    x = torch.randn(2, 2, 5, 1)
+    private = sample_label_parameters(x, generator, 0.0)
+    shared = sample_episode_latents(2, 1, torch.device("cpu"), generator)
+
+    with pytest.raises(ValueError, match=r"lie in \[0, 1\]"):
+        apply_shared_task_latents(private, shared, 1.1)
