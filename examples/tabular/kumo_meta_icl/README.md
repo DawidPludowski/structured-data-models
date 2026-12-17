@@ -48,6 +48,45 @@ Training loss is not used for stopping because every optimizer step sees newly s
 
 Default rule: minimum 150 optimizer steps, patience of 6 consecutive validation checks without an improvement of at least `1e-4`, maximum 600 steps. The checkpoint with the best validation loss is restored before final test evaluation. Final evaluation episodes are not used for checkpoint selection. The JSON summary records the full validation history, stopping decision and selected step.
 
+### Run the focused calibration
+
+First run a tiny smoke test (it still downloads/loads the pretrained Kumo checkpoint):
+
+```bash
+uv run python examples/tabular/kumo_meta_icl/run_synthetic.py \
+  --steps 2 --batch-size 2 --auxiliary-datasets 2 \
+  --auxiliary-rows 8 --auxiliary-support-rows 4 \
+  --target-support 4 --target-query 4 \
+  --num-features 1 --min-num-features 1 \
+  --rho-values 0 1 --validation-episodes 4 --eval-episodes 4 \
+  --token-audit-episodes 0 --decoder-variants dual \
+  --regimes matched_only --early-stopping-min-steps 1 \
+  --output runs/kumo_meta_icl_hierarchical_smoke.pt
+```
+
+For a full local run with one seed, the default settings are already configured
+for the focused calibration:
+
+```bash
+uv run python examples/tabular/kumo_meta_icl/run_synthetic.py \
+  --decoder-variants dual --regimes matched_only \
+  --output runs/kumo_meta_icl_hierarchical_local/dual/seed_0.pt
+```
+
+### Submit the five-seed Slurm array
+
+The dedicated script runs only `dual` / `matched_only` for seeds 0–4. It does
+not use `sbatch --export`, writes to a new result directory, and refuses to
+overwrite an existing checkpoint or JSON summary.
+
+```bash
+mkdir -p logs runs/kumo_meta_icl_hierarchical/dual
+sbatch examples/tabular/kumo_meta_icl/slurm/run_hierarchical.sbatch
+```
+
+The previous multi-decoder Slurm script remains available separately as
+`slurm/run_array.sbatch`.
+
 ### Previous decoder-variant / rich-trait sweep
 
 The script now defaults to the focused hierarchical calibration described
