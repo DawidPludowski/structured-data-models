@@ -2098,8 +2098,26 @@ def main() -> None:
     parser.add_argument("--steps", type=int, default=600)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--auxiliary-datasets", type=int, default=6)
-    parser.add_argument("--auxiliary-rows", type=int, default=48)
-    parser.add_argument("--auxiliary-support-rows", type=int, default=24)
+    parser.add_argument("--auxiliary-rows", type=int, default=80)
+    parser.add_argument("--auxiliary-support-rows", type=int, default=64)
+    parser.add_argument(
+        "--rho-values",
+        nargs="+",
+        type=float,
+        default=(0.0, 0.5, 0.9, 1.0),
+        help="Target/auxiliary latent-parameter correlations sampled per training episode.",
+    )
+    parser.add_argument("--validation-episodes", type=int, default=64)
+    parser.add_argument(
+        "--early-stopping",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Stop using fixed validation tasks and restore the best validation checkpoint.",
+    )
+    parser.add_argument("--early-stopping-interval", type=int, default=25)
+    parser.add_argument("--early-stopping-min-steps", type=int, default=150)
+    parser.add_argument("--early-stopping-patience", type=int, default=6)
+    parser.add_argument("--early-stopping-min-delta", type=float, default=1e-4)
     parser.add_argument(
         "--decoder-variants",
         nargs="+",
@@ -2112,33 +2130,25 @@ def main() -> None:
             "target",
             "target_dual",
         ),
-        default=(
-            "legacy",
-            "single",
-            "support",
-            "two_query",
-            "dual",
-            "target",
-            "target_dual",
-        ),
+        default=("dual",),
     )
-    parser.add_argument("--target-support", type=int, default=12)
+    parser.add_argument("--target-support", type=int, default=32)
     parser.add_argument("--min-target-support", type=int, default=None)
     parser.add_argument("--target-query", type=int, default=64)
     parser.add_argument("--min-target-query", type=int, default=None)
     parser.add_argument(
-        "--num-features", type=int, default=8,
+        "--num-features", type=int, default=1,
         help="Maximum numerical feature width; each task samples its own logical feature count.",
     )
     parser.add_argument("--min-num-features", type=int, default=1)
     parser.add_argument("--min-auxiliary-rows", type=int, default=None)
     parser.add_argument("--min-auxiliary-support-rows", type=int, default=None)
-    parser.add_argument("--support-range", type=float, default=0.2)
+    parser.add_argument("--support-range", type=float, default=1.0)
     parser.add_argument(
         "--noise-std-values",
         nargs="+",
         type=float,
-        default=(0.0, 0.01, 0.05, 0.1),
+        default=(0.0,),
         help="Discrete observation-noise levels sampled independently per task.",
     )
     parser.add_argument(
@@ -2147,9 +2157,12 @@ def main() -> None:
         default=None,
         help="Legacy override: use one fixed noise level instead of --noise-std-values.",
     )
-    parser.add_argument("--interaction-probability", type=float, default=0.5)
-    parser.add_argument("--eval-episodes", type=int, default=128)
-    parser.add_argument("--token-audit-episodes", type=int, default=16)
+    parser.add_argument("--interaction-probability", type=float, default=0.0)
+    parser.add_argument(
+        "--eval-episodes", type=int, default=32,
+        help="Number of evaluation episodes per target-family and rho combination.",
+    )
+    parser.add_argument("--token-audit-episodes", type=int, default=8)
     parser.add_argument("--bootstrap-replicates", type=int, default=1000)
     parser.add_argument("--learning-rate", type=float, default=1e-3)
     parser.add_argument("--log-interval", type=int, default=25)
@@ -2162,7 +2175,7 @@ def main() -> None:
         "--regimes",
         nargs="+",
         choices=("matched_only", "mixed"),
-        default=("matched_only", "mixed"),
+        default=("matched_only",),
     )
     parser.add_argument(
         "--output", type=Path, default=Path("kumo-meta-icl-results.pt")
@@ -2171,13 +2184,13 @@ def main() -> None:
     # Existing maximum-count arguments remain usable; the corresponding
     # minimums default to conservative ranges and are clamped for smoke runs.
     if args.min_target_support is None:
-        args.min_target_support = min(args.target_support, 4)
+        args.min_target_support = args.target_support
     if args.min_target_query is None:
-        args.min_target_query = min(args.target_query, 32)
+        args.min_target_query = args.target_query
     if args.min_auxiliary_rows is None:
-        args.min_auxiliary_rows = min(args.auxiliary_rows, 32)
+        args.min_auxiliary_rows = args.auxiliary_rows
     if args.min_auxiliary_support_rows is None:
-        args.min_auxiliary_support_rows = min(args.auxiliary_support_rows, 8)
+        args.min_auxiliary_support_rows = args.auxiliary_support_rows
     if args.noise_std is not None:
         args.noise_std_values = (args.noise_std,)
     else:
@@ -2189,6 +2202,30 @@ def main() -> None:
         parser.error("--auxiliary-datasets must be at least 2")
     if args.eval_episodes < args.batch_size or args.eval_episodes % args.batch_size:
         parser.error("--eval-episodes must be >= batch-size and divisible by it")
+    if (
+        args.validation_episodes < args.batch_size
+        or args.validation_episodes % args.batch_size
+    ):
+        parser.error(
+            "--validation-episodes must be >= batch-size and divisible by it"
+        )
+    if not args.rho_values or any(
+        not 0.0 <= value <= 1.0 for value in args.rho_values
+    ):
+        parser.error("--rho-values must be non-empty and every value must lie in [0, 1]")
+    if len(set(args.rho_values)) != len(args.rho_values):
+        parser.error("--rho-values must not contain duplicates")
+    if (
+        args.early_stopping_interval < 1
+        or args.early_stopping_min_steps < 1
+        or args.early_stopping_min_steps > args.steps
+        or args.early_stopping_patience < 1
+        or args.early_stopping_min_delta < 0
+    ):
+        parser.error(
+            "Invalid early-stopping settings: require positive interval/min-steps/"
+            "patience, min-steps <= steps, and non-negative min-delta"
+        )
     if args.token_audit_episodes < 0 or args.token_audit_episodes > args.eval_episodes:
         parser.error("--token-audit-episodes must be between 0 and eval-episodes")
     if (
@@ -2217,8 +2254,8 @@ def main() -> None:
         )
     if not args.decoder_variants or len(set(args.decoder_variants)) != len(args.decoder_variants):
         parser.error("--decoder-variants must contain unique variants")
-    if not 0 < args.support_range < 1:
-        parser.error("--support-range must be between 0 and 1")
+    if not 0 < args.support_range <= 1:
+        parser.error("--support-range must be in (0, 1]")
     if (
         args.min_num_features < 1
         or args.num_features < args.min_num_features
@@ -2242,8 +2279,13 @@ def main() -> None:
 
     print(f"loading pretrained Kumo regression backbone on {device}...", flush=True)
     kumo = KumoTabular(task=Task.regression, size=args.size, device=device)
-    print("building fixed evaluation episodes...", flush=True)
+    print("building fixed evaluation episodes by family and rho...", flush=True)
     evaluation_data = build_evaluation_data(args, device)
+    print(
+        f"building fixed validation bank ({args.validation_episodes} episodes)...",
+        flush=True,
+    )
+    validation_batches = build_validation_data(args, device)
 
     decoder_experiments: dict[str, dict[str, dict[str, Any]]] = {}
     metrics_before_by_variant: dict[str, Any] = {}
