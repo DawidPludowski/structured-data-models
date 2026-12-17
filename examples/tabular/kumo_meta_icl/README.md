@@ -83,7 +83,7 @@ The default command runs all seven decoder variants and both training regimes:
 
 ```bash
 uv run python examples/tabular/kumo_meta_icl/run_synthetic.py \
-  --output runs/kumo_meta_icl_decoder_sweep/seed_0.pt
+  --output runs/kumo_meta_icl_rich_traits/seed_0.pt
 ```
 
 A small smoke configuration is:
@@ -94,7 +94,7 @@ uv run python examples/tabular/kumo_meta_icl/run_synthetic.py \
   --auxiliary-support-rows 4 --target-support 4 --target-query 8 \
   --eval-episodes 4 --token-audit-episodes 2 --bootstrap-replicates 100 \
   --decoder-variants legacy single support two_query dual target target_dual \
-  --regimes matched_only --output runs/kumo_meta_icl_decoder_sweep/smoke.pt
+  --regimes matched_only --output runs/kumo_meta_icl_rich_traits/smoke.pt
 ```
 
 Select individual variants with `--decoder-variants`, for example:
@@ -102,7 +102,7 @@ Select individual variants with `--decoder-variants`, for example:
 ```bash
 uv run python examples/tabular/kumo_meta_icl/run_synthetic.py \
   --decoder-variants dual target_dual --regimes matched_only mixed \
-  --output runs/kumo_meta_icl_decoder_sweep/selected.pt
+  --output runs/kumo_meta_icl_rich_traits/selected.pt
 ```
 
 The `legacy` variant uses all `--auxiliary-rows` as labelled support. Every
@@ -112,14 +112,14 @@ other variant requires `2 <= --auxiliary-support-rows < --auxiliary-rows`.
 
 `slurm/run_array.sbatch` runs five seeds for each of the seven variants. Each
 array task runs both training regimes for one `(variant, seed)` pair, writes a
-separate result file under `runs/kumo_meta_icl_decoder_sweep/<variant>/`, and
+separate result file under `runs/kumo_meta_icl_rich_traits/<variant>/`, and
 loads Kumo only once. The array has 35 tasks and limits concurrency to two.
 The script contains its own default settings; no `sbatch --export` argument is
 required. Adjust the settings and resource directives in the script for the
 cluster before submission.
 
 ```bash
-mkdir -p logs runs/kumo_meta_icl_decoder_sweep
+mkdir -p logs runs/kumo_meta_icl_rich_traits
 sbatch examples/tabular/kumo_meta_icl/slurm/run_array.sbatch
 ```
 
@@ -129,9 +129,9 @@ After all jobs finish:
 
 ```bash
 uv run python examples/tabular/kumo_meta_icl/aggregate_results.py \
-  runs/kumo_meta_icl_decoder_sweep \
-  --json-output runs/kumo_meta_icl_decoder_sweep/aggregate.json \
-  --csv-output runs/kumo_meta_icl_decoder_sweep/aggregate.csv
+  runs/kumo_meta_icl_rich_traits \
+  --json-output runs/kumo_meta_icl_rich_traits/aggregate.json \
+  --csv-output runs/kumo_meta_icl_rich_traits/aggregate.csv
 ```
 
 The aggregate keys identify both decoder variant and training regime, for
