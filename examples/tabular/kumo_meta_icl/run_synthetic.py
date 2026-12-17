@@ -873,6 +873,12 @@ def _finalize_metrics(
         "target_mean": target_mean,
         "prediction_mean": to_float(accumulator["sum_prediction"]) / count,
         "episode_count": len(episode_values["rmse"]),
+        # Ordered exactly like the evaluation batches and their task-trait metadata.
+        # This enables trait-conditioned evaluation without duplicating traits per decoder.
+        "episode_metrics": {
+            name: episode_values[name]
+            for name in ("rmse", "mae", "bias", "r2")
+        },
         "rmse_episode_mean": sum(episode_values["rmse"]) / len(episode_values["rmse"]),
         "mae_episode_mean": sum(episode_values["mae"]) / len(episode_values["mae"]),
         "r2_episode_mean": sum(episode_values["r2"]) / len(episode_values["r2"]),
