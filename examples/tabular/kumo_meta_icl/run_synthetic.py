@@ -151,12 +151,93 @@ def sample_noise_levels(
     return levels[indices]
 
 
+def sample_episode_latents(
+    batch_size: int,
+    num_features: int,
+    device: torch.device,
+    generator: torch.Generator,
+) -> dict[str, Tensor]:
+    """Sample episode-level latent coefficients shared by related tasks."""
+    return {
+        "coefficients": 0.6 * torch.randn(
+            batch_size, 1, num_features, device=device, generator=generator
+        ),
+        "intercept_noise": 0.2 * torch.randn(
+            batch_size, 1, 1, device=device, generator=generator
+        ),
+        "interaction_weights": 0.6 * torch.randn(
+            batch_size, 1, num_features, device=device, generator=generator
+        ),
+    }
+
+
+def apply_shared_task_latents(
+    parameters: dict[str, Tensor],
+    shared_latents: dict[str, Tensor],
+    coefficient_correlation: float | Tensor,
+) -> dict[str, Tensor]:
+    """Mix episode-level and task-private parameters with correlation rho.
+
+    For each parameter block, task values are
+    sqrt(rho) * shared + sqrt(1-rho) * private. This preserves the marginal
+    variance while giving target/auxiliary task parameters correlation rho.
+    """
+    result = dict(parameters)
+    reference = result["private_coefficients"]
+    if isinstance(coefficient_correlation, Tensor):
+        rho = coefficient_correlation.to(device=reference.device, dtype=reference.dtype)
+    else:
+        rho = torch.full(
+            result["private_coefficients"].shape[:2],
+            float(coefficient_correlation),
+            device=reference.device,
+            dtype=reference.dtype,
+        )
+    expected_shape = result["private_coefficients"].shape[:2]
+    if rho.ndim == 1 and expected_shape[1] == 1:
+        rho = rho[:, None]
+    if tuple(rho.shape) != tuple(expected_shape):
+        raise ValueError(
+            "coefficient_correlation must have shape "
+            f"{tuple(expected_shape)}, got {tuple(rho.shape)}"
+        )
+    if not torch.isfinite(rho).all() or (rho < 0).any() or (rho > 1).any():
+        raise ValueError("coefficient_correlation values must lie in [0, 1]")
+
+    shared_scale = rho.sqrt()[..., None]
+    private_scale = (1.0 - rho).clamp_min(0.0).sqrt()[..., None]
+    for name in ("coefficients", "intercept_noise", "interaction_weights"):
+        shared = shared_latents[name].expand_as(result[f"private_{name}"])
+        result[name] = (
+            shared_scale * shared
+            + private_scale * result[f"private_{name}"]
+        )
+    result["coefficient_correlation"] = rho
+    return result
+
+
+def sample_task_relatedness(
+    batch_size: int,
+    rho_values: tuple[float, ...] | list[float],
+    device: torch.device,
+    generator: torch.Generator,
+) -> Tensor:
+    """Sample a configured task-relatedness level independently per episode."""
+    values = torch.as_tensor(rho_values, device=device, dtype=torch.float32)
+    indices = torch.randint(
+        values.numel(), (batch_size,), device=device, generator=generator
+    )
+    return values[indices]
+
+
 def sample_label_parameters(
     x: Tensor,
     generator: torch.Generator,
     noise_std: float | Tensor,
     interaction_probability: float = 0.0,
     num_columns: Tensor | None = None,
+    shared_latents: dict[str, Tensor] | None = None,
+    coefficient_correlation: float | Tensor = 0.0,
 ) -> dict[str, Tensor]:
     """Sample coefficients and task traits for a batch of synthetic tasks.
 
@@ -235,23 +316,23 @@ def sample_label_parameters(
         & valid_feature_mask
     )
 
-    return {
-        "coefficients": 0.6
-        * torch.randn(
-            batch_size,
-            num_datasets,
-            num_features,
-            device=x.device,
-            generator=generator,
-        ),
-        "intercept_noise": 0.2
-        * torch.randn(
-            batch_size,
-            num_datasets,
-            1,
-            device=x.device,
-            generator=generator,
-        ),
+    private_coefficients = 0.6 * torch.randn(
+        batch_size, num_datasets, num_features,
+        device=x.device, generator=generator,
+    )
+    private_intercept_noise = 0.2 * torch.randn(
+        batch_size, num_datasets, 1,
+        device=x.device, generator=generator,
+    )
+    private_interaction_weights = 0.6 * torch.randn(
+        batch_size, num_datasets, num_features,
+        device=x.device, generator=generator,
+    )
+    parameters = {
+        "coefficients": private_coefficients,
+        "private_coefficients": private_coefficients,
+        "intercept_noise": private_intercept_noise,
+        "private_intercept_noise": private_intercept_noise,
         "observation_noise": noise_levels[..., None]
         * torch.randn(
             batch_size,
@@ -265,15 +346,16 @@ def sample_label_parameters(
         "interaction_enabled": interaction_enabled,
         "interaction_feature_count": interaction_counts,
         "interaction_mask": interaction_mask,
-        "interaction_weights": 0.6
-        * torch.randn(
-            batch_size,
-            num_datasets,
-            num_features,
-            device=x.device,
-            generator=generator,
-        ),
+        "interaction_weights": private_interaction_weights,
+        "private_interaction_weights": private_interaction_weights,
     }
+    if shared_latents is not None:
+        parameters = apply_shared_task_latents(
+            parameters, shared_latents, coefficient_correlation
+        )
+    else:
+        parameters["coefficient_correlation"] = torch.zeros_like(noise_levels)
+    return parameters
 
 
 def render_labels(
@@ -326,6 +408,8 @@ def sample_target(
     noise_std: float | Tensor,
     interaction_probability: float = 0.0,
     num_columns: Tensor | None = None,
+    shared_latents: dict[str, Tensor] | None = None,
+    coefficient_correlation: float | Tensor = 0.0,
 ) -> tuple[Tensor, Tensor, Tensor, dict[str, Tensor]]:
     """Sample a target with narrow support and full-domain queries, without per-task centering."""
     batch_size = family_ids.numel()
@@ -346,6 +430,13 @@ def sample_target(
         noise_std,
         interaction_probability=interaction_probability,
         num_columns=None if num_columns is None else num_columns[:, None],
+        shared_latents=shared_latents,
+        coefficient_correlation=(
+            coefficient_correlation[:, None]
+            if isinstance(coefficient_correlation, Tensor)
+            and coefficient_correlation.ndim == 1
+            else coefficient_correlation
+        ),
     )
     y = render_labels(x, family_ids, parameters).squeeze(1)
     return (
