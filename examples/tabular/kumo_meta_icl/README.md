@@ -1,6 +1,6 @@
 # Kumo Meta-ICL: auxiliary dataset decoder sweep
 
-This experiment compares six ways to compress each auxiliary dataset into
+This experiment compares seven ways to compress each auxiliary dataset into
 memory tokens. The pretrained Kumo regression backbone remains frozen; only
 the selected decoder poolers, target-support pooler (for conditioned variants),
 and auxiliary cross-attention modules are optimized.
@@ -34,7 +34,9 @@ pool over the same full set of row states. Comparing it with `dual` and
 `target_dual` helps distinguish the value of support/query separation from
 the effect of giving target rows more memory slots.
 
-## Synthetic task families
+## Synthetic task families and factorized task traits
+
+The five function families are unchanged:
 
 | Family | Basis | Adapter training? | Purpose |
 |---|---|---:|---|
@@ -44,10 +46,16 @@ the effect of giving target rows more memory slots.
 | Polynomial | `x - 0.35*x^3` | No | Shape-generalization control |
 | Shifted exponential | `exp(x) - 1 + 2.5` | No | Asymmetric shape and non-zero target-mean shift |
 
-Every task has independently sampled coefficients, intercept noise, and
-observation noise. Auxiliary and target tasks share a family prior, not the
-same coefficients or underlying function. Labels are not standardized per
-dataset, so the shifted-exponential offset remains observable.
+We now vary several **task traits independently of the function-family ID**:
+
+- **Observation noise:** each target and auxiliary task samples a noise standard deviation from `--noise-std-values` (default: `0.0 0.01 0.05 0.1`).
+- **Feature count:** each task independently samples its logical feature count between `--min-num-features` and `--num-features`. Inputs are padded to the maximum width and Kumo receives the actual count through `num_columns`.
+- **Interactions:** with probability `--interaction-probability` (default 0.5), a task selects a random subset of at least two active features, forms a weighted scalar projection, and applies the same family basis to that projection. Otherwise it uses the original additive construction `sum_j beta_j * phi(x_j)`.
+- **Sample counts:** each training/evaluation batch samples target support/query counts and auxiliary total/support counts from configured minimum-to-maximum ranges. Counts vary between batches; feature, noise, and interaction traits vary independently across individual tasks.
+
+The function-family label therefore refers only to the scalar response shape. Noise, dimensionality, interactions, and sample counts are recorded as separate task traits. In `matched_only`, auxiliary tasks match the target's function-family ID; the other traits remain independently sampled. This lets us test whether transfer comes from response-shape similarity rather than accidentally matching every aspect of a task.
+
+Every task retains independently sampled coefficients and intercept noise. No per-task target centering or scaling is introduced. Evaluation batches record their task traits in `evaluation_task_traits`; training logs sampled traits at the configured logging interval in `training_task_traits`.
 
 ## Training regimes and paired evaluation
 
@@ -71,7 +79,7 @@ type so support/query tokens can be inspected separately.
 
 ## Run locally
 
-The default command runs all six decoder variants and both training regimes:
+The default command runs all seven decoder variants and both training regimes:
 
 ```bash
 uv run python examples/tabular/kumo_meta_icl/run_synthetic.py \
