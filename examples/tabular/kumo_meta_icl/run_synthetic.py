@@ -2369,6 +2369,8 @@ def main() -> None:
                 training_losses,
                 gate_history,
                 training_task_traits,
+                validation_history,
+                early_stopping_summary,
                 training_seconds,
             ) = train_regime(
                 model,
@@ -2376,6 +2378,7 @@ def main() -> None:
                 device,
                 regime,
                 initial_adapter_state,
+                validation_batches,
             )
             start_eval = time.perf_counter()
             metrics_after, tokens_after, geometry_after = evaluate_suite(
@@ -2398,6 +2401,8 @@ def main() -> None:
                 "training_losses": training_losses,
                 "gate_history": gate_history,
                 "training_task_traits": training_task_traits,
+                "validation_history": validation_history,
+                "early_stopping": early_stopping_summary,
                 "training_seconds": training_seconds,
                 "evaluation_seconds": evaluation_seconds,
                 "dataset_decoder": adapter_state["dataset_decoder"],
@@ -2442,6 +2447,9 @@ def main() -> None:
         "held_out_families": [FAMILY_NAMES[family] for family in HELD_OUT_FAMILIES],
         "family_offset": {FAMILY_NAMES[SHIFTED_FAMILY]: SHIFTED_OFFSET},
         "auxiliary_flows": list(FLOW_NAMES),
+        "rho_values": list(args.rho_values),
+        "validation_episodes": args.validation_episodes,
+        "evaluation_episodes_per_family_rho": args.eval_episodes,
         "evaluation_task_traits": {
             family_name: [batch["task_traits"] for batch in batches]
             for family_name, batches in evaluation_data.items()
@@ -2482,6 +2490,8 @@ def main() -> None:
                 "training_losses": result["training_losses"],
                 "gate_history": result["gate_history"],
                 "training_task_traits": result["training_task_traits"],
+                "validation_history": result["validation_history"],
+                "early_stopping": result["early_stopping"],
                 "training_seconds": result["training_seconds"],
                 "evaluation_seconds": result["evaluation_seconds"],
             }
