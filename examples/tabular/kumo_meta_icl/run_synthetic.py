@@ -1642,31 +1642,30 @@ def train_regime(
         losses.append(loss.detach())
 
         # Retain task traits for every optimizer step, not only progress logs.
+        # Keep small detached tensors on-device during training. They are
+        # transferred to CPU in batches after the loop to avoid per-step CUDA
+        # synchronization just for experiment metadata.
         task_trait_history.append(
             {
                 "step": step,
-                "target_family_id": target_family_ids.detach().cpu().tolist(),
-                "auxiliary_family_id": auxiliary_family_ids.detach().cpu().tolist(),
-                "target_num_features": target_num_columns.detach().cpu().tolist(),
-                "auxiliary_num_features": auxiliary_num_columns.detach().cpu().tolist(),
+                "target_family_id": target_family_ids.detach(),
+                "auxiliary_family_id": auxiliary_family_ids.detach(),
+                "target_num_features": target_num_columns.detach(),
+                "auxiliary_num_features": auxiliary_num_columns.detach(),
                 "target_support_rows": target_support_rows,
                 "target_query_rows": target_query_rows,
                 "auxiliary_rows": auxiliary_rows,
                 "auxiliary_support_rows": auxiliary_support_rows,
-                "target_noise_std": target_parameters["noise_std"][:, 0]
-                .detach().cpu().tolist(),
-                "auxiliary_noise_std": auxiliary_parameters["noise_std"]
-                .detach().cpu().tolist(),
-                "target_interaction": target_parameters["interaction_enabled"][:, 0]
-                .detach().cpu().tolist(),
-                "auxiliary_interaction": auxiliary_parameters["interaction_enabled"]
-                .detach().cpu().tolist(),
+                "target_noise_std": target_parameters["noise_std"][:, 0].detach(),
+                "auxiliary_noise_std": auxiliary_parameters["noise_std"].detach(),
+                "target_interaction": target_parameters["interaction_enabled"][:, 0].detach(),
+                "auxiliary_interaction": auxiliary_parameters["interaction_enabled"].detach(),
                 "target_interaction_feature_count": target_parameters[
                     "interaction_feature_count"
-                ][:, 0].detach().cpu().tolist(),
+                ][:, 0].detach(),
                 "auxiliary_interaction_feature_count": auxiliary_parameters[
                     "interaction_feature_count"
-                ].detach().cpu().tolist(),
+                ].detach(),
             }
         )
 
@@ -1701,11 +1700,47 @@ def train_regime(
             )
 
     loss_history = torch.stack(losses).cpu().tolist()
+    tensor_trait_keys = (
+        "target_family_id",
+        "auxiliary_family_id",
+        "target_num_features",
+        "auxiliary_num_features",
+        "target_noise_std",
+        "auxiliary_noise_std",
+        "target_interaction",
+        "auxiliary_interaction",
+        "target_interaction_feature_count",
+        "auxiliary_interaction_feature_count",
+    )
+    stacked_traits = {
+        key: torch.stack([record[key] for record in task_trait_history], dim=0)
+        .detach()
+        .cpu()
+        .tolist()
+        for key in tensor_trait_keys
+    }
+    scalar_trait_keys = (
+        "target_support_rows",
+        "target_query_rows",
+        "auxiliary_rows",
+        "auxiliary_support_rows",
+    )
+    task_trait_records = []
+    for step_index, record in enumerate(task_trait_history):
+        trait_record = {"step": record["step"]}
+        trait_record.update(
+            {key: stacked_traits[key][step_index] for key in tensor_trait_keys}
+        )
+        trait_record.update(
+            {key: record[key] for key in scalar_trait_keys}
+        )
+        task_trait_records.append(trait_record)
+
     return (
         clone_adapter_state(model),
         loss_history,
         gate_history,
-        task_trait_history,
+        task_trait_records,
         time.perf_counter() - start_time,
     )
 
