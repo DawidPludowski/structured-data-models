@@ -52,6 +52,13 @@ DECODER_VARIANT="${DECODER_VARIANTS[VARIANT_INDEX]}"
 
 mkdir -p "${OUTPUT_ROOT}/${DECODER_VARIANT}"
 OUTPUT_PATH="${OUTPUT_ROOT}/${DECODER_VARIANT}/seed_${SEED}.pt"
+JSON_PATH="${OUTPUT_PATH%.pt}.json"
+if [[ -e "${OUTPUT_PATH}" || -e "${JSON_PATH}" ]]; then
+    echo "Refusing to overwrite existing result for ${DECODER_VARIANT}/seed_${SEED}:" >&2
+    echo "  ${OUTPUT_PATH}" >&2
+    echo "  ${JSON_PATH}" >&2
+    exit 3
+fi
 
 export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}"
 export MKL_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}"
