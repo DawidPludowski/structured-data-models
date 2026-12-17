@@ -529,192 +529,281 @@ def other_families_for(target_family: int) -> tuple[int, ...]:
     return TRAIN_FAMILIES
 
 
+def sample_unrelated_auxiliary_families(
+    target_family_ids: Tensor,
+    num_auxiliary: int,
+    candidate_families: tuple[int, ...],
+    generator: torch.Generator,
+) -> Tensor:
+    """Sample auxiliary families that differ from each episode's target family."""
+    candidates = torch.tensor(
+        candidate_families, device=target_family_ids.device, dtype=torch.long
+    )
+    eligible = (candidates[None, :] != target_family_ids[:, None]).float()
+    choices = torch.multinomial(
+        eligible, num_auxiliary, replacement=True, generator=generator
+    )
+    return candidates[choices]
+
+
+def _rho_key(rho: float) -> str:
+    return f"{rho:.3f}".rstrip("0").rstrip(".")
+
+
+def _build_episode_batch(
+    args: argparse.Namespace,
+    device: torch.device,
+    generator: torch.Generator,
+    target_family_ids: Tensor,
+    target_rho: Tensor,
+) -> dict[str, Any]:
+    """Build paired target/auxiliary data for one batch of hierarchical tasks."""
+    batch_size = target_family_ids.numel()
+    target_rho = target_rho.to(device=device, dtype=torch.float32)
+    if target_rho.shape != (batch_size,):
+        raise ValueError(
+            f"target_rho must have shape {(batch_size,)}, got {tuple(target_rho.shape)}"
+        )
+
+    target_num_columns = sample_feature_counts(
+        batch_size, 1, args.min_num_features, args.num_features,
+        device, generator,
+    ).squeeze(1)
+    auxiliary_num_columns = sample_feature_counts(
+        batch_size, args.auxiliary_datasets,
+        args.min_num_features, args.num_features, device, generator,
+    )
+    target_support_rows = sample_integer(
+        args.min_target_support, args.target_support, device, generator
+    )
+    target_query_rows = sample_integer(
+        args.min_target_query, args.target_query, device, generator
+    )
+    auxiliary_rows = sample_integer(
+        args.min_auxiliary_rows, args.auxiliary_rows, device, generator
+    )
+    auxiliary_support_rows = sample_integer(
+        args.min_auxiliary_support_rows,
+        min(args.auxiliary_support_rows, auxiliary_rows - 1),
+        device,
+        generator,
+    )
+
+    x_aux, categorical_mask_aux = sample_auxiliary_inputs(
+        batch_size,
+        args.auxiliary_datasets,
+        auxiliary_rows,
+        args.num_features,
+        device,
+        generator,
+        auxiliary_num_columns,
+    )
+    auxiliary_noise_std = sample_noise_levels(
+        batch_size,
+        args.auxiliary_datasets,
+        args.noise_std_values,
+        device,
+        generator,
+    )
+    # Keep task-private parameters/noise fixed across evaluation flows. Only
+    # the shared-vs-private latent mixing changes between matched/unrelated.
+    auxiliary_private_parameters = sample_label_parameters(
+        x_aux,
+        generator,
+        auxiliary_noise_std,
+        interaction_probability=args.interaction_probability,
+        num_columns=auxiliary_num_columns,
+    )
+    shared_latents = sample_episode_latents(
+        batch_size, args.num_features, device, generator
+    )
+
+    matched_ids = target_family_ids[:, None].expand(-1, args.auxiliary_datasets)
+    unrelated_ids = sample_unrelated_auxiliary_families(
+        target_family_ids,
+        args.auxiliary_datasets,
+        TRAIN_FAMILIES,
+        generator,
+    )
+    mixed_ids = sample_mixed_auxiliary_families(
+        target_family_ids,
+        args.auxiliary_datasets,
+        TRAIN_FAMILIES,
+        generator,
+    )
+    family_ids_by_flow = {
+        "matched": matched_ids,
+        "unrelated": unrelated_ids,
+        "mixed": mixed_ids,
+        "shuffled": matched_ids,
+    }
+
+    rho_matched = target_rho[:, None].expand(-1, args.auxiliary_datasets)
+    rho_unrelated = torch.zeros_like(rho_matched)
+    rho_mixed = rho_matched * (mixed_ids == target_family_ids[:, None]).to(
+        rho_matched.dtype
+    )
+    rho_by_flow = {
+        "matched": rho_matched,
+        "unrelated": rho_unrelated,
+        "mixed": rho_mixed,
+        "shuffled": rho_matched,
+    }
+
+    y_by_flow: dict[str, Tensor] = {}
+    for flow_name in ("matched", "unrelated", "mixed"):
+        flow_parameters = apply_shared_task_latents(
+            auxiliary_private_parameters,
+            shared_latents,
+            rho_by_flow[flow_name],
+        )
+        y_by_flow[flow_name] = render_labels(
+            x_aux, family_ids_by_flow[flow_name], flow_parameters
+        )
+
+    shuffled_order = torch.rand(
+        batch_size,
+        args.auxiliary_datasets,
+        auxiliary_rows,
+        device=device,
+        generator=generator,
+    ).argsort(dim=-1)
+    y_by_flow["shuffled"] = y_by_flow["matched"].gather(
+        dim=-1, index=shuffled_order
+    )
+
+    target_noise_std = sample_noise_levels(
+        batch_size, 1, args.noise_std_values, device, generator
+    )
+    x_target, y_support, y_query, target_parameters = sample_target(
+        target_family_ids,
+        target_support_rows,
+        target_query_rows,
+        args.num_features,
+        args.support_range,
+        device,
+        generator,
+        target_noise_std,
+        interaction_probability=args.interaction_probability,
+        num_columns=target_num_columns,
+        shared_latents=shared_latents,
+        coefficient_correlation=target_rho,
+    )
+    categorical_mask_target = torch.zeros(
+        batch_size, args.num_features, dtype=torch.bool, device=device
+    )
+
+    trait_metadata = {
+        "target": {
+            "family_ids": target_family_ids.detach().cpu().tolist(),
+            "num_features": target_num_columns.detach().cpu().tolist(),
+            "support_rows": target_support_rows,
+            "query_rows": target_query_rows,
+            "noise_std": target_parameters["noise_std"][:, 0]
+            .detach().cpu().tolist(),
+            "interaction": target_parameters["interaction_enabled"][:, 0]
+            .detach().cpu().tolist(),
+            "interaction_feature_count": target_parameters[
+                "interaction_feature_count"
+            ][:, 0].detach().cpu().tolist(),
+            "coefficient_correlation": target_rho.detach().cpu().tolist(),
+        },
+        "auxiliary": {
+            "family_id_by_flow": {
+                flow_name: ids.detach().cpu().tolist()
+                for flow_name, ids in family_ids_by_flow.items()
+            },
+            "num_features": auxiliary_num_columns.detach().cpu().tolist(),
+            "total_rows": auxiliary_rows,
+            "support_rows": auxiliary_support_rows,
+            "noise_std": auxiliary_private_parameters["noise_std"]
+            .detach().cpu().tolist(),
+            "interaction": auxiliary_private_parameters["interaction_enabled"]
+            .detach().cpu().tolist(),
+            "interaction_feature_count": auxiliary_private_parameters[
+                "interaction_feature_count"
+            ].detach().cpu().tolist(),
+            "coefficient_correlation_by_flow": {
+                flow_name: values.detach().cpu().tolist()
+                for flow_name, values in rho_by_flow.items()
+            },
+        },
+    }
+    return {
+        "x_aux": x_aux,
+        "categorical_mask_aux": categorical_mask_aux,
+        "y_by_flow": y_by_flow,
+        "family_ids_by_flow": family_ids_by_flow,
+        "x_target": x_target,
+        "y_support": y_support,
+        "y_query": y_query,
+        "categorical_mask_target": categorical_mask_target,
+        "target_num_columns": target_num_columns,
+        "auxiliary_num_columns": auxiliary_num_columns,
+        "target_support_rows": target_support_rows,
+        "target_query_rows": target_query_rows,
+        "auxiliary_rows": auxiliary_rows,
+        "auxiliary_support_rows": auxiliary_support_rows,
+        "task_traits": trait_metadata,
+    }
+
+
 def build_evaluation_data(
     args: argparse.Namespace,
     device: torch.device,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Build paired evaluation episodes with recorded task-level traits."""
+    """Build fixed paired episodes for every target family and rho level."""
     suite: dict[str, list[dict[str, Any]]] = {}
-    for family_index, target_family in enumerate((*TRAIN_FAMILIES, *HELD_OUT_FAMILIES)):
-        generator = torch.Generator(device=device).manual_seed(
-            args.seed + 100_000 + family_index
-        )
-        target_ids = torch.full(
-            (args.batch_size,), target_family, device=device, dtype=torch.long
-        )
-        other_families = other_families_for(target_family)
-        batches: list[dict[str, Any]] = []
-
-        for _ in range(args.eval_episodes // args.batch_size):
-            target_num_columns = sample_feature_counts(
-                args.batch_size, 1, args.min_num_features, args.num_features,
-                device, generator,
-            ).squeeze(1)
-            auxiliary_num_columns = sample_feature_counts(
-                args.batch_size, args.auxiliary_datasets,
-                args.min_num_features, args.num_features, device, generator,
+    target_families = (*TRAIN_FAMILIES, *HELD_OUT_FAMILIES)
+    for family_index, target_family in enumerate(target_families):
+        for rho_index, rho in enumerate(args.rho_values):
+            generator = torch.Generator(device=device).manual_seed(
+                args.seed + 100_000 + family_index * 10_000 + rho_index * 100
             )
-            target_support_rows = sample_integer(
-                args.min_target_support, args.target_support, device, generator
+            target_ids = torch.full(
+                (args.batch_size,), target_family, device=device, dtype=torch.long
             )
-            target_query_rows = sample_integer(
-                args.min_target_query, args.target_query, device, generator
+            rho_batch = torch.full(
+                (args.batch_size,), float(rho), device=device, dtype=torch.float32
             )
-            auxiliary_rows = sample_integer(
-                args.min_auxiliary_rows, args.auxiliary_rows, device, generator
-            )
-            auxiliary_support_rows = sample_integer(
-                args.min_auxiliary_support_rows,
-                min(args.auxiliary_support_rows, auxiliary_rows - 1),
-                device,
-                generator,
-            )
-
-            x_aux, categorical_mask_aux = sample_auxiliary_inputs(
-                args.batch_size,
-                args.auxiliary_datasets,
-                auxiliary_rows,
-                args.num_features,
-                device,
-                generator,
-                auxiliary_num_columns,
-            )
-            aux_noise_std = sample_noise_levels(
-                args.batch_size,
-                args.auxiliary_datasets,
-                args.noise_std_values,
-                device,
-                generator,
-            )
-            aux_parameters = sample_label_parameters(
-                x_aux,
-                generator,
-                aux_noise_std,
-                interaction_probability=args.interaction_probability,
-                num_columns=auxiliary_num_columns,
-            )
-            matched_ids = target_ids[:, None].expand(-1, args.auxiliary_datasets)
-            unrelated_candidates = torch.tensor(
-                other_families, device=device, dtype=torch.long
-            )
-            unrelated_episode_ids = unrelated_candidates[
-                torch.randint(
-                    unrelated_candidates.numel(),
-                    (args.batch_size,),
-                    device=device,
-                    generator=generator,
-                )
+            batches = [
+                _build_episode_batch(args, device, generator, target_ids, rho_batch)
+                for _ in range(args.eval_episodes // args.batch_size)
             ]
-            unrelated_ids = unrelated_episode_ids[:, None].expand(
-                -1, args.auxiliary_datasets
-            )
-            mixed_ids = sample_mixed_auxiliary_families(
-                target_ids,
-                args.auxiliary_datasets,
-                other_families,
-                generator,
-            )
-            shuffled_order = torch.rand(
-                args.batch_size,
-                args.auxiliary_datasets,
-                auxiliary_rows,
-                device=device,
-                generator=generator,
-            ).argsort(dim=-1)
+            suite[f"{FAMILY_NAMES[target_family]}__rho_{_rho_key(float(rho))}"] = batches
+    return suite
 
-            y_by_flow = {
-                "matched": render_labels(x_aux, matched_ids, aux_parameters),
-                "unrelated": render_labels(x_aux, unrelated_ids, aux_parameters),
-                "mixed": render_labels(x_aux, mixed_ids, aux_parameters),
-            }
-            y_by_flow["shuffled"] = y_by_flow["matched"].gather(
-                dim=-1,
-                index=shuffled_order,
-            )
-            family_ids_by_flow = {
-                "matched": matched_ids,
-                "unrelated": unrelated_ids,
-                "mixed": mixed_ids,
-                "shuffled": matched_ids,
-            }
 
-            target_noise_std = sample_noise_levels(
-                args.batch_size, 1, args.noise_std_values, device, generator
-            )
-            (
-                x_target,
-                y_support,
-                y_query,
-                target_parameters,
-            ) = sample_target(
-                target_ids,
-                target_support_rows,
-                target_query_rows,
-                args.num_features,
-                args.support_range,
+def build_validation_data(
+    args: argparse.Namespace,
+    device: torch.device,
+) -> list[dict[str, Any]]:
+    """Build a fixed, balanced validation bank from fresh training-family tasks."""
+    generator = torch.Generator(device=device).manual_seed(args.seed + 700_001)
+    validation_batches: list[dict[str, Any]] = []
+    family_values = TRAIN_FAMILIES
+    rho_values = tuple(float(value) for value in args.rho_values)
+
+    # Cycle through family x rho combinations so the validation bank is balanced
+    # even when its size is not an exact multiple of the number of combinations.
+    episode_indices = torch.arange(args.validation_episodes)
+    family_indices = episode_indices % len(family_values)
+    rho_indices = (episode_indices // len(family_values)) % len(rho_values)
+    all_family_ids = torch.tensor(family_values, device=device)[family_indices]
+    all_rho = torch.tensor(rho_values, device=device)[rho_indices]
+
+    for start in range(0, args.validation_episodes, args.batch_size):
+        stop = start + args.batch_size
+        validation_batches.append(
+            _build_episode_batch(
+                args,
                 device,
                 generator,
-                target_noise_std,
-                interaction_probability=args.interaction_probability,
-                num_columns=target_num_columns,
+                all_family_ids[start:stop],
+                all_rho[start:stop],
             )
-            categorical_mask_target = torch.zeros(
-                args.batch_size,
-                args.num_features,
-                dtype=torch.bool,
-                device=device,
-            )
-            trait_metadata = {
-                "target": {
-                    "family": FAMILY_NAMES[target_family],
-                    "num_features": target_num_columns.detach().cpu().tolist(),
-                    "support_rows": target_support_rows,
-                    "query_rows": target_query_rows,
-                    "noise_std": target_parameters["noise_std"][:, 0]
-                    .detach().cpu().tolist(),
-                    "interaction": target_parameters["interaction_enabled"][:, 0]
-                    .detach().cpu().tolist(),
-                    "interaction_feature_count": target_parameters[
-                        "interaction_feature_count"
-                    ][:, 0].detach().cpu().tolist(),
-                },
-                "auxiliary": {
-                    "family_id_by_flow": {
-                        flow_name: ids.detach().cpu().tolist()
-                        for flow_name, ids in family_ids_by_flow.items()
-                    },
-                    "num_features": auxiliary_num_columns.detach().cpu().tolist(),
-                    "total_rows": auxiliary_rows,
-                    "support_rows": auxiliary_support_rows,
-                    "noise_std": aux_parameters["noise_std"].detach().cpu().tolist(),
-                    "interaction": aux_parameters["interaction_enabled"]
-                    .detach().cpu().tolist(),
-                    "interaction_feature_count": aux_parameters[
-                        "interaction_feature_count"
-                    ].detach().cpu().tolist(),
-                },
-            }
-            batches.append(
-                {
-                    "x_aux": x_aux,
-                    "categorical_mask_aux": categorical_mask_aux,
-                    "y_by_flow": y_by_flow,
-                    "family_ids_by_flow": family_ids_by_flow,
-                    "x_target": x_target,
-                    "y_support": y_support,
-                    "y_query": y_query,
-                    "categorical_mask_target": categorical_mask_target,
-                    "target_num_columns": target_num_columns,
-                    "auxiliary_num_columns": auxiliary_num_columns,
-                    "target_support_rows": target_support_rows,
-                    "target_query_rows": target_query_rows,
-                    "auxiliary_rows": auxiliary_rows,
-                    "auxiliary_support_rows": auxiliary_support_rows,
-                    "task_traits": trait_metadata,
-                }
-            )
-        suite[FAMILY_NAMES[target_family]] = batches
-    return suite
+        )
+    return validation_batches
 
 def _bootstrap_mean_ci(
     values: list[float],
