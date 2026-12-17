@@ -55,7 +55,7 @@ We now vary several **task traits independently of the function-family ID**:
 
 The function-family label therefore refers only to the scalar response shape. Noise, dimensionality, interactions, and sample counts are recorded as separate task traits. In `matched_only`, auxiliary tasks match the target's function-family ID; the other traits remain independently sampled. This lets us test whether transfer comes from response-shape similarity rather than accidentally matching every aspect of a task.
 
-Every task retains independently sampled coefficients and intercept noise. No per-task target centering or scaling is introduced. Evaluation batches record their task traits in `evaluation_task_traits`; training logs sampled traits at the configured logging interval in `training_task_traits`.
+Every task retains independently sampled coefficients and intercept noise. No per-task target centering or scaling is introduced. Evaluation batches record their task traits in `evaluation_task_traits`; training records sampled traits at every optimizer step in `training_task_traits`.
 
 ## Training regimes and paired evaluation
 
