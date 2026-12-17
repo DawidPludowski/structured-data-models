@@ -87,6 +87,21 @@ sbatch examples/tabular/kumo_meta_icl/slurm/run_hierarchical.sbatch
 The previous multi-decoder Slurm script remains available separately as
 `slurm/run_array.sbatch`.
 
+After the hierarchical array completes, aggregate its per-seed summaries:
+
+```bash
+uv run python examples/tabular/kumo_meta_icl/aggregate_results.py \
+  runs/kumo_meta_icl_hierarchical \
+  --json-output runs/kumo_meta_icl_hierarchical/aggregate.json \
+  --csv-output runs/kumo_meta_icl_hierarchical/aggregate.csv
+```
+
+Open `analyze_decoder_sweep.ipynb` from the repository root to inspect the rho
+sweep, paired gains over Kumo/support mean, and validation/early-stopping curves.
+It defaults to `runs/kumo_meta_icl_hierarchical`; alternatively set
+`KUMO_META_ICL_RESULTS` before launching Jupyter to point it at another run
+directory.
+
 ### Previous decoder-variant / rich-trait sweep
 
 The script now defaults to the focused hierarchical calibration described
