@@ -411,7 +411,7 @@ def sample_target(
     shared_latents: dict[str, Tensor] | None = None,
     coefficient_correlation: float | Tensor = 0.0,
 ) -> tuple[Tensor, Tensor, Tensor, dict[str, Tensor]]:
-    """Sample a target with narrow support and full-domain queries, without per-task centering."""
+    """Sample a target with support in [-support_range, support_range] and full-domain queries, without per-task centering."""
     batch_size = family_ids.numel()
     x_support = sample_inputs(
         batch_size, 1, support_rows, num_features,
@@ -1201,7 +1201,6 @@ def encode_auxiliary_memory(
     )
 
 
-@torch.inference_mode()
 @torch.inference_mode()
 def evaluate_validation_loss(
     model: KumoMetaTabular,
