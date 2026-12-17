@@ -609,6 +609,8 @@ def build_evaluation_data(
                     "y_support": y_support,
                     "y_query": y_query,
                     "categorical_mask_target": categorical_mask_target,
+                    "target_num_columns": target_num_columns,
+                    "auxiliary_num_columns": auxiliary_num_columns,
                     "target_support_rows": target_support_rows,
                     "target_query_rows": target_query_rows,
                     "auxiliary_rows": auxiliary_rows,
@@ -960,6 +962,8 @@ def encode_auxiliary_memory(
     categorical_mask_target: Tensor,
     args: argparse.Namespace,
     auxiliary_support_rows: int | None = None,
+    num_columns_aux: Tensor | None = None,
+    num_columns_target: Tensor | None = None,
 ) -> Tensor:
     """Encode auxiliary datasets with the selected support/query convention."""
     batch_size, num_datasets, num_rows, _ = x_aux.shape
@@ -993,6 +997,7 @@ def encode_auxiliary_memory(
             x_support=x_target[:, : y_support.size(-1)],
             y_support=y_support,
             categorical_mask=categorical_mask_target,
+            num_columns=num_columns_target,
         )
 
     return model.encode_auxiliary(
@@ -1001,6 +1006,7 @@ def encode_auxiliary_memory(
         categorical_mask_aux=categorical_mask_aux,
         row_lengths=row_lengths,
         support_lengths=support_lengths,
+        num_columns=num_columns_aux,
         target_context=target_context,
     )
 
@@ -1049,6 +1055,8 @@ def evaluate_family(
         y_query = batch["y_query"]
         target_support_rows = batch["target_support_rows"]
         auxiliary_support_rows = batch["auxiliary_support_rows"]
+        num_columns_target = batch["target_num_columns"]
+        num_columns_aux = batch["auxiliary_num_columns"]
         x_query = x_target[:, target_support_rows:]
         categorical_mask_target = batch["categorical_mask_target"]
 
@@ -1056,6 +1064,7 @@ def evaluate_family(
             x=x_target,
             y=y_support,
             categorical_mask=categorical_mask_target,
+            num_columns=num_columns_target,
         )
         quantile_predictions: dict[str, Tensor] = {"baseline": baseline_quantiles}
         for flow_name in FLOW_NAMES:
@@ -1070,6 +1079,8 @@ def evaluate_family(
                 categorical_mask_target=categorical_mask_target,
                 args=args,
                 auxiliary_support_rows=auxiliary_support_rows,
+                num_columns_aux=num_columns_aux,
+                num_columns_target=num_columns_target,
             )
             if phase_label == "before":
                 # All auxiliary gates are still exactly zero before training.
@@ -1080,6 +1091,7 @@ def evaluate_family(
                     y=y_support,
                     categorical_mask=categorical_mask_target,
                     auxiliary_memory=memory,
+                    num_columns=num_columns_target,
                 )
 
             remaining = token_audit_episodes - captured_episodes
