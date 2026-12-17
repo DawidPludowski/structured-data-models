@@ -786,7 +786,7 @@ def build_validation_data(
 
     # Cycle through family x rho combinations so the validation bank is balanced
     # even when its size is not an exact multiple of the number of combinations.
-    episode_indices = torch.arange(args.validation_episodes)
+    episode_indices = torch.arange(args.validation_episodes, device=device)
     family_indices = episode_indices % len(family_values)
     rho_indices = (episode_indices // len(family_values)) % len(rho_values)
     all_family_ids = torch.tensor(family_values, device=device)[family_indices]
