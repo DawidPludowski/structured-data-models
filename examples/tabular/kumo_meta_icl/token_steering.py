@@ -25,7 +25,6 @@ import torch
 from torch import Tensor, nn
 
 from sdm import Task
-from sdm.models.kumo.tabular.meta import AuxiliaryCrossAttention
 from sdm.models.kumo.tabular.model import KumoTabular
 
 QUANTILE_LEVELS = torch.linspace(0.001, 0.999, 999)
@@ -49,14 +48,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--support-points", type=int, default=7)
     parser.add_argument("--support-limit", type=float, default=math.pi / 6)
     parser.add_argument("--query-points", type=int, default=401)
-    parser.add_argument("--attention-heads", type=int, default=8)
-    parser.add_argument(
-        "--cross-attention-gate",
-        type=float,
-        default=2.0,
-        help="Raw gate parameter; the effective residual multiplier is tanh(value).",
-    )
-    parser.add_argument("--adapter-seed", type=int, default=1729)
+    parser.add_argument("--preprocessing-seed", type=int, default=1729)
     parser.add_argument("--log-interval", type=int, default=25)
     parser.add_argument(
         "--output",
@@ -77,8 +69,6 @@ def parse_args() -> argparse.Namespace:
         parser.error("--query-points must exceed --support-points")
     if args.support_limit <= 0:
         parser.error("--support-limit must be positive")
-    if args.attention_heads < 1:
-        parser.error("--attention-heads must be positive")
     if args.log_interval < 1:
         parser.error("--log-interval must be positive")
     if not args.seeds:
@@ -90,75 +80,37 @@ def make_episode(
     args: argparse.Namespace,
     device: torch.device,
 ) -> dict[str, Tensor | float]:
-    """Build ambiguous support and two dense, paired query targets."""
+    """Build ambiguous support and dense query targets on the same domain."""
     x_support = torch.linspace(
-        -args.support_limit,
-        args.support_limit,
-        args.support_points,
-        device=device,
-        dtype=torch.float32,
+        -args.support_limit, args.support_limit, args.support_points,
+        device=device, dtype=torch.float32,
     )
     y_sin_support = torch.sin(torch.pi * x_support)
     y_linear_support = x_support
     y_support = 0.5 * (y_sin_support + y_linear_support)
 
     x_query = torch.linspace(
-        -args.support_limit,
-        args.support_limit,
-        args.query_points,
-        device=device,
-        dtype=torch.float32,
+        -args.support_limit, args.support_limit, args.query_points,
+        device=device, dtype=torch.float32,
     )
-    y_query = {
-        "sin": torch.sin(torch.pi * x_query),
-        "linear": x_query,
-    }
-
-    # The midpoint construction makes the support RMSE to sin and identity
-    # exactly equal (up to floating-point roundoff).
+    y_query = {"sin": torch.sin(torch.pi * x_query), "linear": x_query}
     support_rmse = {
         "sin": torch.sqrt(torch.mean((y_support - y_sin_support).square())),
         "linear": torch.sqrt(torch.mean((y_support - y_linear_support).square())),
     }
 
-    # Standardize features and targets from the support set, as described in
-    # the Kumo paper's regression inference/training setup.
-    x_mean = x_support.mean()
-    x_scale = x_support.std(unbiased=False).clamp_min(1e-6)
+    # The SDM default target recipe uses population standardization. Keep these
+    # statistics for standardized loss reporting; pass raw data to Kumo.
     y_mean = y_support.mean()
     y_scale = y_support.std(unbiased=False).clamp_min(1e-6)
-
-    x_all = torch.cat((x_support, x_query))
-    x_all_standardized = ((x_all - x_mean) / x_scale).clamp(-100.0, 100.0)
-    y_support_standardized = (y_support - y_mean) / y_scale
-    y_query_standardized = {
-        name: (values - y_mean) / y_scale
-        for name, values in y_query.items()
-    }
-
     return {
-        "x_support": x_support,
-        "y_support": y_support,
-        "x_query": x_query,
-        "y_query_sin": y_query["sin"],
-        "y_query_linear": y_query["linear"],
-        "x_all_standardized": x_all_standardized.reshape(1, -1, 1),
-        "y_support_standardized": y_support_standardized.reshape(1, -1),
-        "y_query_sin_standardized": y_query_standardized["sin"].reshape(1, -1),
-        "y_query_linear_standardized": y_query_standardized["linear"].reshape(1, -1),
-        "categorical_mask": torch.zeros((1, 1), dtype=torch.bool, device=device),
-        "x_mean": x_mean,
-        "x_scale": x_scale,
-        "y_mean": y_mean,
-        "y_scale": y_scale,
+        "x_support": x_support, "y_support": y_support, "x_query": x_query,
+        "y_query_sin": y_query["sin"], "y_query_linear": y_query["linear"],
+        "y_mean": y_mean, "y_scale": y_scale,
         "support_rmse_sin": support_rmse["sin"],
         "support_rmse_linear": support_rmse["linear"],
-        "support_max_abs_function_gap": torch.max(
-            torch.abs(y_sin_support - y_linear_support)
-        ),
-        "query_max_abs_function_gap": torch.max(
-            torch.abs(y_query["sin"] - y_query["linear"])
-        ),
+        "support_max_abs_function_gap": torch.max(torch.abs(y_sin_support-y_linear_support)),
+        "query_max_abs_function_gap": torch.max(torch.abs(y_query["sin"]-y_query["linear"])),
     }
 
 
@@ -169,26 +121,45 @@ def pinball_loss(prediction: Tensor, target: Tensor) -> Tensor:
     return torch.maximum(levels * difference, (levels - 1.0) * difference).mean()
 
 
+def quantile_matrix(prediction: Tensor) -> Tensor:
+    """Return one query-by-quantile matrix from the public Kumo output."""
+    if prediction.ndim == 3:
+        if prediction.size(0) != 1:
+            raise ValueError(f"Expected one prediction batch, got {tuple(prediction.shape)}")
+        prediction = prediction[0]
+    if prediction.ndim != 2 or prediction.size(-1) != 999:
+        raise ValueError(f"Expected [num_queries, 999] quantiles, got {tuple(prediction.shape)}")
+    return prediction
+
+
 def compact_quantiles(prediction: Tensor) -> dict[str, Tensor]:
-    """Keep q10/q50/q90 for plotting; optimization uses all 999 quantiles."""
+    prediction = quantile_matrix(prediction)
     return {
-        name: prediction[0, :, index].detach().float().cpu()
+        name: prediction[:, index].detach().float().cpu()
         for name, index in QUANTILE_INDICES.items()
     }
 
 
+def standardized_pinball_loss(
+    prediction: Tensor, target_original: Tensor, y_mean: Tensor, y_scale: Tensor
+) -> Tensor:
+    prediction = quantile_matrix(prediction)
+    return pinball_loss(
+        (prediction - y_mean) / y_scale,
+        (target_original - y_mean) / y_scale,
+    )
+
+
 def prediction_metrics(
     prediction: Tensor,
-    target_standardized: Tensor,
     target_original: Tensor,
     y_mean: Tensor,
     y_scale: Tensor,
     baseline_median_original: Tensor,
 ) -> dict[str, float]:
-    loss = pinball_loss(prediction, target_standardized)
-    median_original = (
-        prediction[0, :, QUANTILE_INDICES["q50"]].float() * y_scale + y_mean
-    )
+    prediction = quantile_matrix(prediction)
+    loss = standardized_pinball_loss(prediction, target_original, y_mean, y_scale)
+    median_original = prediction[:, QUANTILE_INDICES["q50"]].float()
     error = median_original - target_original
     return {
         "pinball_loss_standardized": float(loss.detach()),
@@ -222,75 +193,18 @@ def make_initial_token(
     raise ValueError(f"Unknown token layout: {layout}")
 
 
-def build_fixed_cross_attention(
-    layers: int,
-    channels: int,
-    heads: int,
-    device: torch.device,
-    dtype: torch.dtype,
-    seed: int,
-    raw_gate: float,
-) -> nn.ModuleList:
-    """Create fixed cross-attention adapters; only the token is optimized."""
-    # Keep adapter initialization independent of token seeds and use the exact
-    # same frozen adapter stack in every paired comparison.
-    with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(seed)
-        modules = nn.ModuleList(
-            AuxiliaryCrossAttention(channels, heads)
-            for _ in range(layers)
-        )
-    modules = modules.to(device=device, dtype=dtype)
-    with torch.no_grad():
-        for module in modules:
-            module.gate.fill_(raw_gate)
-    for parameter in modules.parameters():
-        parameter.requires_grad_(False)
-    modules.eval()
-    return modules
-
-
 @contextmanager
-def token_hooks(
-    backbone: nn.Module,
-    tokens: Tensor,
-    layout: str,
-    injection: str,
-    cross_attention: nn.ModuleList,
-) -> Iterator[None]:
-    """Inject token(s) after each ICL block, without changing Kumo's source."""
-    layers = backbone.icl_block.layers
-    if layout == "shared" and tokens.shape[0] != 1:
+def token_hooks(backbone: nn.Module, tokens: Tensor) -> Iterator[None]:
+    """Add one shared token after every frozen Kumo ICL layer."""
+    if tokens.shape[0] != 1:
         raise ValueError("Shared layout must contain exactly one token")
-    if layout == "per_layer" and tokens.shape[0] != len(layers):
-        raise ValueError("Per-layer layout must contain one token per ICL layer")
-
     handles = []
-
-    for layer_index, layer in enumerate(layers):
-        def hook(
-            _module: nn.Module,
-            _inputs: tuple[Any, ...],
-            output: Tensor,
-            index: int = layer_index,
-        ) -> Tensor:
+    for layer in backbone.icl_block.layers:
+        def hook(_module: nn.Module, _inputs: tuple[Any, ...], output: Tensor) -> Tensor:
             if not isinstance(output, Tensor):
-                raise TypeError(
-                    "Expected an ICL layer to return a Tensor; "
-                    f"received {type(output).__name__}"
-                )
-            token_index = 0 if layout == "shared" else index
-            memory = tokens[token_index : token_index + 1].expand(
-                output.size(0), -1, -1
-            )
-            if injection == "direct_add":
-                return output + memory
-            if injection == "cross_attention":
-                return cross_attention[index](output, memory)
-            raise ValueError(f"Unknown injection mode: {injection}")
-
+                raise TypeError(f"Expected Tensor ICL output, got {type(output).__name__}")
+            return output + tokens.expand(output.size(0), -1, -1)
         handles.append(layer.register_forward_hook(hook))
-
     try:
         yield
     finally:
@@ -299,51 +213,54 @@ def token_hooks(
 
 
 def run_icl(
+    model: KumoTabular,
     backbone: nn.Module,
-    row_states: Tensor,
-    y_support_standardized: Tensor,
+    x_support: Tensor,
+    y_support: Tensor,
+    x_query: Tensor,
+    *,
     tokens: Tensor | None = None,
-    layout: str | None = None,
-    injection: str | None = None,
-    cross_attention: nn.ModuleList | None = None,
+    preprocessing_seed: int = 1729,
 ) -> Tensor:
-    """Run the ICL stack, optionally installing the token-only intervention."""
-    if tokens is None:
-        return backbone.icl_block(
-            x=row_states.clone(),
-            y=y_support_standardized,
-        )
+    """Run Kumo through its public API and default preprocessing recipe.
 
-    if layout is None or injection is None or cross_attention is None:
-        raise ValueError("Token layout, injection mode, and adapters are required")
-    with token_hooks(
-        backbone,
-        tokens,
-        layout,
-        injection,
-        cross_attention,
-    ):
-        return backbone.icl_block(
-            x=row_states.clone(),
-            y=y_support_standardized,
-        )
+    A fresh generator with the same seed keeps the recipe's randomized sign
+    flips fixed over all token updates. Requiring gradients on the query input
+    activates SDM's differentiable forward path for the injected token.
+    """
+    query = x_query.reshape(-1, 1).detach().clone()
+    if tokens is not None and torch.is_grad_enabled():
+        query.requires_grad_(True)
+    generator = torch.Generator(device=query.device).manual_seed(preprocessing_seed)
+    kwargs = {
+        "x_context": x_support.reshape(-1, 1),
+        "y_context": y_support.reshape(-1, 1),
+        "x_query": query,
+        "num_estimators": 1,
+        "generator": generator,
+    }
+    if tokens is None:
+        output = model(**kwargs)
+    else:
+        with token_hooks(backbone, tokens):
+            output = model(**kwargs)
+    return quantile_matrix(output.numerical)
+
 
 
 def compute_prediction_metrics(
     prediction: Tensor,
-    target_standardized: Tensor,
     target_original: Tensor,
     episode: dict[str, Tensor | float],
     baseline_median_original: Tensor,
 ) -> dict[str, float]:
     return prediction_metrics(
-        prediction,
-        target_standardized,
-        target_original,
+        prediction, target_original,
         episode["y_mean"],  # type: ignore[arg-type]
         episode["y_scale"],  # type: ignore[arg-type]
         baseline_median_original,
     )
+
 
 
 def main() -> None:
@@ -368,75 +285,33 @@ def main() -> None:
     channels = backbone.icl_block.head[0].in_features
     num_layers = len(backbone.icl_block.layers)
 
-    if channels % args.attention_heads != 0:
-        raise ValueError(
-            f"ICL width {channels} is not divisible by "
-            f"{args.attention_heads} attention heads"
-        )
-
     episode = make_episode(args, device)
-    x_all = episode["x_all_standardized"]  # type: ignore[assignment]
-    y_support = episode["y_support_standardized"]  # type: ignore[assignment]
-    categorical_mask = episode["categorical_mask"]  # type: ignore[assignment]
-    y_scale = episode["y_scale"]  # type: ignore[assignment]
-    y_mean = episode["y_mean"]  # type: ignore[assignment]
+    x_support = episode["x_support"]  # type: ignore[assignment]
+    y_support = episode["y_support"]  # type: ignore[assignment]
+    x_query = episode["x_query"]  # type: ignore[assignment]
 
-    # The row encoder is fixed and its inputs never change. Cache its output
-    # once; this is equivalent to recomputing it on every token step because
-    # Kumo is frozen and in eval mode.
     with torch.no_grad():
-        row_states = backbone.row_embedding(
-            x=x_all,
-            y=y_support,
-            categorical_mask=categorical_mask,
-        )
-        row_states = backbone.row_project(row_states)
         baseline_quantiles = run_icl(
-            backbone,
-            row_states,
-            y_support,
+            kumo, backbone, x_support, y_support, x_query,
+            preprocessing_seed=args.preprocessing_seed,
         )
-
-        # Check that the cached path matches the ordinary frozen backbone.
-        full_baseline = backbone(
-            x=x_all,
-            y=y_support,
-            categorical_mask=categorical_mask,
+        repeated_baseline = run_icl(
+            kumo, backbone, x_support, y_support, x_query,
+            preprocessing_seed=args.preprocessing_seed,
         )
-    if not torch.allclose(
-        baseline_quantiles, full_baseline, atol=1e-5, rtol=1e-4
-    ):
-        raise RuntimeError(
-            "Cached row-embedding path does not match the ordinary Kumo forward pass"
-        )
+    if not torch.allclose(baseline_quantiles, repeated_baseline, atol=1e-6, rtol=1e-6):
+        raise RuntimeError("Kumo default-recipe preprocessing is not deterministic")
 
     query_count = int(episode["x_query"].numel())  # type: ignore[union-attr]
-    baseline_median_original = (
-        baseline_quantiles[0, :, QUANTILE_INDICES["q50"]].float() * y_scale
-        + y_mean
-    )
+    baseline_median_original = quantile_matrix(baseline_quantiles)[:, QUANTILE_INDICES["q50"]].float()
     baseline_predictions = compact_quantiles(baseline_quantiles)
-    baseline_metrics = {}
+    baseline_metrics = {}    baseline_metrics = {}
     for target_name in TARGETS:
-        target_standardized = episode[f"y_query_{target_name}_standardized"]
         target_original = episode[f"y_query_{target_name}"]
         baseline_metrics[target_name] = compute_prediction_metrics(
-            baseline_quantiles,
-            target_standardized,  # type: ignore[arg-type]
-            target_original,  # type: ignore[arg-type]
-            episode,
-            baseline_median_original,
+            baseline_quantiles, target_original,  # type: ignore[arg-type]
+            episode, baseline_median_original,
         )
-
-    cross_attention = build_fixed_cross_attention(
-        layers=num_layers,
-        channels=channels,
-        heads=args.attention_heads,
-        device=device,
-        dtype=dtype,
-        seed=args.adapter_seed,
-        raw_gate=args.cross_attention_gate,
-    )
 
     support_rmse = {
         name: float(episode[f"support_rmse_{name}"])  # type: ignore[arg-type]
@@ -468,8 +343,9 @@ def main() -> None:
             "query_count": query_count,
             "quantile_levels": 999,
             "note": (
-                "Oracle controllability test: dense query labels are used to "
-                "optimize the token. Kumo and all injection modules are frozen."
+                "Oracle controllability test: dense query labels optimize a shared "
+                "token. Kumo remains frozen; the public SDM preprocessing and "
+                "output postprocessing pipeline is applied."
             ),
         },
         "config": {
@@ -481,12 +357,9 @@ def main() -> None:
             "support_points": args.support_points,
             "support_limit": args.support_limit,
             "query_points": args.query_points,
-            "cross_attention_heads": args.attention_heads,
-            "cross_attention_raw_gate": args.cross_attention_gate,
-            "cross_attention_effective_gate": math.tanh(
-                args.cross_attention_gate
-            ),
-            "adapter_seed": args.adapter_seed,
+            "num_estimators": 1,
+            "preprocessing_seed": args.preprocessing_seed,
+            "inference_path": "KumoTabular public forward with default_recipe",
             "log_interval": args.log_interval,
         },
         "data": {
@@ -505,7 +378,7 @@ def main() -> None:
         seed_key = str(seed)
         payload["runs"][seed_key] = {}
 
-        # A common base vector pairs all four configurations at initialization.
+        # One initial vector is shared across every ICL layer.
         base_token = make_initial_token(
             channels=channels,
             layers=num_layers,
@@ -528,20 +401,19 @@ def main() -> None:
 
                 with torch.no_grad():
                     initial_prediction = run_icl(
-                        backbone,
-                        row_states,
-                        y_support,
-                        tokens=initial_parameter,
-                        layout=layout,
-                        injection=injection,
-                        cross_attention=cross_attention,
-                    )
+                            kumo,
+                            backbone,
+                            x_support,
+                            y_support,
+                            x_query,
+                            tokens=initial_parameter,
+                            preprocessing_seed=args.preprocessing_seed,
+                        )
 
                 initial_target_metrics = {}
                 for target_name in TARGETS:
                     initial_target_metrics[target_name] = compute_prediction_metrics(
                         initial_prediction,
-                        episode[f"y_query_{target_name}_standardized"],  # type: ignore[arg-type]
                         episode[f"y_query_{target_name}"],  # type: ignore[arg-type]
                         episode,
                         baseline_median_original,
@@ -557,9 +429,6 @@ def main() -> None:
                 }
 
                 for target_name in TARGETS:
-                    target_standardized = episode[
-                        f"y_query_{target_name}_standardized"
-                    ]
                     target_original = episode[f"y_query_{target_name}"]
 
                     # Reset to the exact same initial token for each target.
@@ -573,7 +442,11 @@ def main() -> None:
 
                     with torch.no_grad():
                         initial_loss = float(
-                            pinball_loss(initial_prediction, target_standardized)  # type: ignore[arg-type]
+                            standardized_pinball_loss(
+                                initial_prediction, target_original,  # type: ignore[arg-type]
+                                episode["y_mean"],  # type: ignore[arg-type]
+                                episode["y_scale"],  # type: ignore[arg-type]
+                            )
                         )
                     history.append(
                         {
@@ -587,17 +460,18 @@ def main() -> None:
                     for step in range(1, args.steps + 1):
                         optimizer.zero_grad(set_to_none=True)
                         prediction = run_icl(
+                            kumo,
                             backbone,
-                            row_states,
+                            x_support,
                             y_support,
+                            x_query,
                             tokens=tokens,
-                            layout=layout,
-                            injection=injection,
-                            cross_attention=cross_attention,
+                            preprocessing_seed=args.preprocessing_seed,
                         )
-                        loss = pinball_loss(
-                            prediction,
-                            target_standardized,  # type: ignore[arg-type]
+                        loss = standardized_pinball_loss(
+                            prediction, target_original,  # type: ignore[arg-type]
+                            episode["y_mean"],  # type: ignore[arg-type]
+                            episode["y_scale"],  # type: ignore[arg-type]
                         )
                         if not torch.isfinite(loss):
                             raise RuntimeError(
@@ -615,18 +489,19 @@ def main() -> None:
                         ):
                             with torch.no_grad():
                                 current_prediction = run_icl(
-                                    backbone,
-                                    row_states,
-                                    y_support,
-                                    tokens=tokens,
-                                    layout=layout,
-                                    injection=injection,
-                                    cross_attention=cross_attention,
-                                )
+                            kumo,
+                            backbone,
+                            x_support,
+                            y_support,
+                            x_query,
+                            tokens=tokens,
+                            preprocessing_seed=args.preprocessing_seed,
+                        )
                                 current_loss = float(
-                                    pinball_loss(
-                                        current_prediction,
-                                        target_standardized,  # type: ignore[arg-type]
+                                    standardized_pinball_loss(
+                                        current_prediction, target_original,  # type: ignore[arg-type]
+                                        episode["y_mean"],  # type: ignore[arg-type]
+                                        episode["y_scale"],  # type: ignore[arg-type]
                                     )
                                 )
                             history.append(
@@ -646,20 +521,17 @@ def main() -> None:
 
                     with torch.no_grad():
                         final_prediction = run_icl(
+                            kumo,
                             backbone,
-                            row_states,
+                            x_support,
                             y_support,
+                            x_query,
                             tokens=tokens,
-                            layout=layout,
-                            injection=injection,
-                            cross_attention=cross_attention,
+                            preprocessing_seed=args.preprocessing_seed,
                         )
                     final_metrics = compute_prediction_metrics(
-                        final_prediction,
-                        target_standardized,  # type: ignore[arg-type]
-                        target_original,  # type: ignore[arg-type]
-                        episode,
-                        baseline_median_original,
+                        final_prediction, target_original,  # type: ignore[arg-type]
+                        episode, baseline_median_original,
                     )
                     final_metrics["optimization_seconds"] = (
                         time.perf_counter() - start_time
