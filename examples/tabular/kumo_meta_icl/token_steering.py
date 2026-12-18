@@ -122,13 +122,35 @@ def pinball_loss(prediction: Tensor, target: Tensor) -> Tensor:
 
 
 def quantile_matrix(prediction: Tensor) -> Tensor:
-    """Return one query-by-quantile matrix from the public Kumo output."""
+    """Reduce Kumo's leading prediction-member axis to [queries, quantiles].
+
+    Kumo's default regression output aggregation uses a 20% trimmed mean.
+    When its public call returns a leading member axis, apply that same
+    aggregation here before optimization or plotting.
+    """
     if prediction.ndim == 3:
-        if prediction.size(0) != 1:
-            raise ValueError(f"Expected one prediction batch, got {tuple(prediction.shape)}")
-        prediction = prediction[0]
+        if prediction.size(-1) != 999:
+            raise ValueError(
+                f"Expected 999 quantiles, got shape {tuple(prediction.shape)}"
+            )
+        if prediction.size(0) > 1:
+            cut = int(0.2 * prediction.size(0))
+            ordered = prediction.sort(dim=0).values
+            if cut:
+                ordered = ordered[cut:-cut]
+            prediction = ordered.mean(dim=0)
+            print(
+                f"Kumo returned {prediction.size(0) if False else 'multiple'} "
+                "prediction members; applied the default 20% trimmed mean.",
+                flush=True,
+            )
+        else:
+            prediction = prediction[0]
     if prediction.ndim != 2 or prediction.size(-1) != 999:
-        raise ValueError(f"Expected [num_queries, 999] quantiles, got {tuple(prediction.shape)}")
+        raise ValueError(
+            "Expected [num_queries, 999] quantiles after aggregation, "
+            f"got {tuple(prediction.shape)}"
+        )
     return prediction
 
 
