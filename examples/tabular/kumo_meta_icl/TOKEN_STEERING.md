@@ -37,8 +37,11 @@ seed keeps randomized preprocessing (notably sign flips) identical across
 baseline, random-token, and optimized-token forward passes.
 
 The loss is computed in support-standardized target units and uses the mean
-pinball loss over Kumo's 999 quantile levels. Predictions and reported RMSE/MAE
-are in original target units after Kumo's normal postprocessing.
+pinball loss over Kumo's 999 quantile levels. If the public call returns a
+leading axis of prediction members, the script aggregates it with Kumo's
+default 20% trimmed mean before optimization and plotting. Predictions and
+reported RMSE/MAE are in original target units after Kumo's normal
+postprocessing.
 
 ## Token intervention
 
