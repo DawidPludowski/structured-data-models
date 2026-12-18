@@ -30,8 +30,8 @@ from sdm.models.kumo.tabular.model import KumoTabular
 
 QUANTILE_LEVELS = torch.linspace(0.001, 0.999, 999)
 QUANTILE_INDICES = {"q10": 99, "q50": 499, "q90": 899}
-INJECTION_MODES = ("direct_add", "cross_attention")
-TOKEN_LAYOUTS = ("shared", "per_layer")
+INJECTION_MODES = ("direct_add",)
+TOKEN_LAYOUTS = ("shared",)
 TARGETS = ("sin", "linear")
 
 
@@ -49,7 +49,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--support-points", type=int, default=7)
     parser.add_argument("--support-limit", type=float, default=math.pi / 6)
     parser.add_argument("--query-points", type=int, default=401)
-    parser.add_argument("--query-limit", type=float, default=math.pi / 2)
     parser.add_argument("--attention-heads", type=int, default=8)
     parser.add_argument(
         "--cross-attention-gate",
@@ -76,8 +75,8 @@ def parse_args() -> argparse.Namespace:
         parser.error("--support-points must be an odd integer >= 3")
     if args.query_points <= args.support_points:
         parser.error("--query-points must exceed --support-points")
-    if not 0 < args.support_limit < args.query_limit:
-        parser.error("Require 0 < support-limit < query-limit")
+    if args.support_limit <= 0:
+        parser.error("--support-limit must be positive")
     if args.attention_heads < 1:
         parser.error("--attention-heads must be positive")
     if args.log_interval < 1:
@@ -99,19 +98,19 @@ def make_episode(
         device=device,
         dtype=torch.float32,
     )
-    y_sin_support = torch.sin(x_support)
+    y_sin_support = torch.sin(torch.pi * x_support)
     y_linear_support = x_support
     y_support = 0.5 * (y_sin_support + y_linear_support)
 
     x_query = torch.linspace(
-        -args.query_limit,
-        args.query_limit,
+        -args.support_limit,
+        args.support_limit,
         args.query_points,
         device=device,
         dtype=torch.float32,
     )
     y_query = {
-        "sin": torch.sin(x_query),
+        "sin": torch.sin(torch.pi * x_query),
         "linear": x_query,
     }
 
@@ -482,7 +481,6 @@ def main() -> None:
             "support_points": args.support_points,
             "support_limit": args.support_limit,
             "query_points": args.query_points,
-            "query_limit": args.query_limit,
             "cross_attention_heads": args.attention_heads,
             "cross_attention_raw_gate": args.cross_attention_gate,
             "cross_attention_effective_gate": math.tanh(
