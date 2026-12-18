@@ -385,6 +385,7 @@ def main() -> None:
             "channels": channels,
             "query_count": query_count,
             "quantile_levels": 999,
+            "prediction_member_aggregation": "20% trimmed mean when a leading member axis is returned",
             "note": (
                 "Oracle controllability test: dense query labels optimize a shared "
                 "token. Kumo remains frozen; the public SDM preprocessing and "
