@@ -305,7 +305,7 @@ def main() -> None:
     query_count = int(episode["x_query"].numel())  # type: ignore[union-attr]
     baseline_median_original = quantile_matrix(baseline_quantiles)[:, QUANTILE_INDICES["q50"]].float()
     baseline_predictions = compact_quantiles(baseline_quantiles)
-    baseline_metrics = {}    baseline_metrics = {}
+    baseline_metrics = {}
     for target_name in TARGETS:
         target_original = episode[f"y_query_{target_name}"]
         baseline_metrics[target_name] = compute_prediction_metrics(
@@ -401,14 +401,14 @@ def main() -> None:
 
                 with torch.no_grad():
                     initial_prediction = run_icl(
-                            kumo,
-                            backbone,
-                            x_support,
-                            y_support,
-                            x_query,
-                            tokens=initial_parameter,
-                            preprocessing_seed=args.preprocessing_seed,
-                        )
+                        kumo,
+                        backbone,
+                        x_support,
+                        y_support,
+                        x_query,
+                        tokens=initial_parameter,
+                        preprocessing_seed=args.preprocessing_seed,
+                    )
 
                 initial_target_metrics = {}
                 for target_name in TARGETS:
@@ -489,14 +489,14 @@ def main() -> None:
                         ):
                             with torch.no_grad():
                                 current_prediction = run_icl(
-                            kumo,
-                            backbone,
-                            x_support,
-                            y_support,
-                            x_query,
-                            tokens=tokens,
-                            preprocessing_seed=args.preprocessing_seed,
-                        )
+                                    kumo,
+                                    backbone,
+                                    x_support,
+                                    y_support,
+                                    x_query,
+                                    tokens=tokens,
+                                    preprocessing_seed=args.preprocessing_seed,
+                                )
                                 current_loss = float(
                                     standardized_pinball_loss(
                                         current_prediction, target_original,  # type: ignore[arg-type]
