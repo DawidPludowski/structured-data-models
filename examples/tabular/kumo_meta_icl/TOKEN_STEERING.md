@@ -55,6 +55,14 @@ The shared and per-layer variants begin from the same random vector; the
 per-layer vector is replicated across layers initially. This pairs their
 initial conditions and isolates the extra per-layer degrees of freedom.
 
+The two paths are not scale-matched: direct addition injects the raw token,
+whereas cross-attention first applies its memory LayerNorm and then fixed random
+value/output projections. The cross-attention residual gate is set to raw value
+2.0 (effective multiplier tanh(2.0)). Treat this as a feasibility comparison
+between two intervention mechanisms, not a clean ranking of their intrinsic
+capacity. The gate, token initialization scale, and optimizer settings are
+configurable from the command line.
+
 ## Interpretation
 
 This is an **oracle controllability / capacity test**, not a deployable
