@@ -121,17 +121,25 @@ def pinball_loss(prediction: Tensor, target: Tensor) -> Tensor:
     return torch.maximum(levels * difference, (levels - 1.0) * difference).mean()
 
 
-def quantile_matrix(prediction: Tensor) -> Tensor:
-    """Reduce Kumo's leading prediction-member axis to [queries, quantiles].
+def quantile_matrix(
+    prediction: Tensor,
+    expected_queries: int | None = None,
+) -> Tensor:
+    """Reduce a leading prediction-member axis to [queries, quantiles].
 
     Kumo's default regression output aggregation uses a 20% trimmed mean.
-    When its public call returns a leading member axis, apply that same
-    aggregation here before optimization or plotting.
+    Apply that aggregation if the public forward returns multiple prediction
+    members, then validate the query and quantile dimensions.
     """
     if prediction.ndim == 3:
         if prediction.size(-1) != 999:
             raise ValueError(
                 f"Expected 999 quantiles, got shape {tuple(prediction.shape)}"
+            )
+        if expected_queries is not None and prediction.size(1) != expected_queries:
+            raise ValueError(
+                f"Expected {expected_queries} queries in Kumo output, "
+                f"got shape {tuple(prediction.shape)}"
             )
         if prediction.size(0) > 1:
             cut = int(0.2 * prediction.size(0))
@@ -139,17 +147,16 @@ def quantile_matrix(prediction: Tensor) -> Tensor:
             if cut:
                 ordered = ordered[cut:-cut]
             prediction = ordered.mean(dim=0)
-            print(
-                f"Kumo returned {prediction.size(0) if False else 'multiple'} "
-                "prediction members; applied the default 20% trimmed mean.",
-                flush=True,
-            )
         else:
             prediction = prediction[0]
     if prediction.ndim != 2 or prediction.size(-1) != 999:
         raise ValueError(
             "Expected [num_queries, 999] quantiles after aggregation, "
             f"got {tuple(prediction.shape)}"
+        )
+    if expected_queries is not None and prediction.size(0) != expected_queries:
+        raise ValueError(
+            f"Expected {expected_queries} query rows, got {tuple(prediction.shape)}"
         )
     return prediction
 
@@ -266,7 +273,21 @@ def run_icl(
     else:
         with token_hooks(backbone, tokens):
             output = model(**kwargs)
-    return quantile_matrix(output.numerical)
+    raw_prediction = output.numerical
+    if (
+        tokens is None
+        and raw_prediction.ndim == 3
+        and raw_prediction.size(0) > 1
+    ):
+        print(
+            f"Kumo returned {raw_prediction.size(0)} prediction members; "
+            "using its default 20% trimmed-mean regression aggregation.",
+            flush=True,
+        )
+    return quantile_matrix(
+        raw_prediction,
+        expected_queries=x_query.numel(),
+    )
 
 
 
