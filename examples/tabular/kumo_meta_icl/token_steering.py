@@ -539,11 +539,6 @@ def main() -> None:
                         cross_attention=cross_attention,
                     )
 
-                initial_median_original = (
-                    initial_prediction[0, :, QUANTILE_INDICES["q50"]].float()
-                    * y_scale
-                    + y_mean
-                )
                 initial_target_metrics = {}
                 for target_name in TARGETS:
                     initial_target_metrics[target_name] = compute_prediction_metrics(
