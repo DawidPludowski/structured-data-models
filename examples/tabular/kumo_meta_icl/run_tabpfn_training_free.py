@@ -138,19 +138,25 @@ def build_episode(
     """Build paired target and auxiliary tasks for all four conditions."""
     generator = torch.Generator(device=device).manual_seed(seed)
     shared = sample_latents(args.num_features, generator, device)
-    x_target, y_target = make_task(
-        family,
+    target_x = -1.0 + 2.0 * torch.rand(
         args.target_support + args.target_query,
         args.num_features,
+        generator=generator,
+        device=device,
+    )
+    target_x[:args.target_support] *= args.support_range
+    target_parameters = mix_latents(
+        shared, sample_latents(args.num_features, generator, device), rho
+    )
+    y_target = render_task(
+        target_x,
+        family,
+        target_parameters,
         args.noise_std,
         args.interaction_probability,
-        args.support_range,
-        args.target_support,
-        shared,
-        rho,
         generator,
-        device,
     )
+    x_target = target_x
     auxiliary_x: list[Tensor] = []
     auxiliary_y: dict[str, list[Tensor]] = {
         flow: [] for flow in FLOW_NAMES
@@ -191,13 +197,15 @@ def build_episode(
                 args.interaction_probability,
                 generator,
             )
-            if flow == "shuffled":
-                permutation = torch.randperm(
-                    args.auxiliary_rows, generator=generator, device=device
-                )
-                y = y[permutation]
             auxiliary_y[flow].append(y)
             auxiliary_families[flow].append(aux_family)
+
+        # The shuffled negative control uses the matched labels with a
+        # row-wise permutation; it does not regenerate another task.
+        permutation = torch.randperm(
+            args.auxiliary_rows, generator=generator, device=device
+        )
+        auxiliary_y["shuffled"][-1] = auxiliary_y["matched"][-1][permutation]
 
     return {
         "x_target": x_target,
@@ -308,20 +316,12 @@ def inject_memory_token(
 
 
 def predict_target(
-    x_support: Tensor,
-    y_support: Tensor,
+    model: TabPFNRegressor,
     x_query: Tensor,
-    device: torch.device,
-    seed: int,
     memory: Tensor | None,
     memory_scale: float,
 ) -> np.ndarray:
-    """Run the same frozen TabPFN-2.5 predictor with optional token injection."""
-    model = make_regressor(device, seed)
-    model.fit(
-        x_support.detach().cpu().numpy(),
-        y_support.detach().cpu().numpy(),
-    )
+    """Run the already-fitted frozen target model with optional token injection."""
     handles: list[Any] = []
     try:
         if memory is not None:
@@ -355,8 +355,13 @@ def evaluate_episode(
     x_query = x_target[args.target_support :]
     y_query = y_target[args.target_support :]
 
+    target_model = make_regressor(device, seed)
+    target_model.fit(
+        x_support.detach().cpu().numpy(),
+        y_support.detach().cpu().numpy(),
+    )
     baseline = predict_target(
-        x_support, y_support, x_query, device, seed, None, args.memory_scale
+        target_model, x_query, None, args.memory_scale
     )
     metrics = {"baseline": metric_row(baseline, y_query)}
     audit: dict[str, Any] = {}
@@ -378,13 +383,7 @@ def evaluate_episode(
         token_stack = torch.stack(tokens)
         memory = token_stack.mean(dim=0)
         prediction = predict_target(
-            x_support,
-            y_support,
-            x_query,
-            device,
-            seed,
-            memory,
-            args.memory_scale,
+            target_model, x_query, memory, args.memory_scale
         )
         metrics[flow] = metric_row(prediction, y_query)
         audit[flow] = {
