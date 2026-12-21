@@ -261,100 +261,223 @@ def _block_hidden(output: Any) -> Tensor:
     return output[0]
 
 
-def extract_feature_group_token(
+def extract_layerwise_tokens(
     model: TabPFNRegressor,
     x_support: Tensor,
     y_support: Tensor,
     x_query: Tensor,
 ) -> tuple[Tensor, dict[str, Any]]:
-    """Capture final v2.5 feature-group states and apply the paper mean readout."""
-    # fit() loads/initializes the selected v2.5 architecture and stores it in
-    # model.models_.  The hook must be attached only after this call.
+    """Extract one feature-group meta-row per TabPFN layer from support rows."""
     model.fit(
         x_support.detach().cpu().numpy(),
         y_support.detach().cpu().numpy(),
     )
     _freeze_fitted_models(model)
     architecture = model.models_[0]
-    captured: list[Tensor] = []
+    thinking_rows = architecture.add_thinking_rows.num_thinking_rows
+    support_end = thinking_rows + x_support.shape[0]
+    captures: list[list[Tensor]] = [[] for _ in architecture.blocks]
+    hidden_shapes: list[list[int] | None] = [None for _ in architecture.blocks]
 
-    def capture(
-        _module: nn.Module, _inputs: tuple[Any, ...], output: Any
-    ) -> None:
-        captured.append(_block_hidden(output).detach())
+    def make_capture(layer_index: int):
+        def capture(
+            _module: nn.Module, _inputs: tuple[Any, ...], output: Any
+        ) -> None:
+            hidden = _block_hidden(output)
+            if hidden.ndim != 4:
+                raise RuntimeError(
+                    "Expected [batch, rows, feature-groups, width], "
+                    f"got {tuple(hidden.shape)}"
+                )
+            if support_end > hidden.shape[1]:
+                raise RuntimeError(
+                    "Captured tensor does not contain all auxiliary support rows: "
+                    f"support_end={support_end}, rows={hidden.shape[1]}"
+                )
+            # Preserve the feature-group axis, including the target cell.
+            support_hidden = hidden[:, thinking_rows:support_end, :, :]
+            captures[layer_index].append(
+                support_hidden.mean(dim=(0, 1)).detach()
+            )
+            if hidden_shapes[layer_index] is None:
+                hidden_shapes[layer_index] = list(hidden.shape)
 
-    handle = architecture.blocks[-1].register_forward_hook(capture)
+        return capture
+
+    handles = [
+        block.register_forward_hook(make_capture(layer_index))
+        for layer_index, block in enumerate(architecture.blocks)
+    ]
     try:
+        # fit_preprocessors uses the full support+query forward path.
         model.predict(x_query.detach().cpu().numpy())
     finally:
-        handle.remove()
+        for handle in handles:
+            handle.remove()
 
-    if len(captured) != 1:
+    missing = [
+        index for index, layer_captures in enumerate(captures)
+        if not layer_captures
+    ]
+    if missing:
         raise RuntimeError(
-            f"Expected one v2.5 final-block pass, captured {len(captured)}."
+            "No auxiliary activations captured for TabPFN layers "
+            f"{missing}; check the inference path and fit_mode."
         )
-    hidden = captured[0]
-    if hidden.ndim != 4:
-        raise RuntimeError(
-            f"Expected [batch, rows, columns, width], got {tuple(hidden.shape)}"
-        )
-    thinking_rows = architecture.add_thinking_rows.num_thinking_rows
-    feature_groups = math.ceil(
-        x_support.shape[1] / architecture.features_per_group
+
+    layer_tokens = torch.stack(
+        [torch.stack(layer_captures).mean(dim=0) for layer_captures in captures]
     )
-    feature_states = hidden[:, thinking_rows:, :feature_groups, :]
-    token = feature_states.mean(dim=(0, 1, 2)).detach()
-    return token, {
-        "hidden_shape": list(hidden.shape),
+    if layer_tokens.ndim != 3:
+        raise RuntimeError(
+            "Expected layer tokens [layers, feature-groups, width], got "
+            f"{tuple(layer_tokens.shape)}"
+        )
+    return layer_tokens, {
+        "num_layers": len(architecture.blocks),
         "thinking_rows": thinking_rows,
-        "feature_groups": feature_groups,
-        "embedding_dim": int(token.numel()),
-        "feature_state_shape": list(feature_states.shape),
-        "token_norm": float(token.norm().cpu()),
+        "support_rows_pooled": int(x_support.shape[0]),
+        "token_shape": list(layer_tokens.shape),
+        "hidden_shapes": hidden_shapes,
+        "token_norms": [float(token.norm().cpu()) for token in layer_tokens],
+        "includes_target_cell": True,
     }
 
 
-def inject_memory_token(
-    model: TabPFNRegressor, memory: Tensor, scale: float
-) -> list[Any]:
-    """Blend the same-space memory vector into every block's hidden states."""
-    if not 0.0 <= scale <= 1.0:
-        raise ValueError(f"Memory mixing coefficient must be in [0, 1], got {scale}")
+def _hidden_from_block_input(container: Any) -> tuple[Tensor, bool]:
+    """Return a block's hidden tensor and whether it uses a list wrapper."""
+    if isinstance(container, list):
+        if len(container) != 1 or not isinstance(container[0], Tensor):
+            raise TypeError("Expected a one-element hidden-state container.")
+        return container[0], True
+    if isinstance(container, Tensor):
+        return container, False
+    raise TypeError(
+        f"Unsupported TabPFN block input container: {type(container).__name__}"
+    )
 
-    handles = []
+
+def inject_layerwise_support_tokens(
+    model: TabPFNRegressor,
+    layer_tokens: Tensor,
+    mode: str,
+    scale: float,
+) -> list[Any]:
+    """Insert one auxiliary meta-row per layer into the target support sequence.
+
+    Persistent mode retains each inserted row in later layers. Layer-local mode
+    removes the row after its own block, so it only participates in that layer.
+    """
+    if mode not in {"persistent", "layer_local"}:
+        raise ValueError(f"Unsupported memory injection mode: {mode}")
+    if scale < 0:
+        raise ValueError(f"Memory token scale must be non-negative, got {scale}")
+    if layer_tokens.ndim != 3:
+        raise ValueError(
+            "Expected layer_tokens [layers, feature-groups, width], got "
+            f"{tuple(layer_tokens.shape)}"
+        )
+
+    handles: list[Any] = []
     for architecture in model.models_:
-        if memory.numel() != architecture.embedding_dim:
+        if layer_tokens.shape[0] != len(architecture.blocks):
             raise ValueError(
-                f"Memory width {memory.numel()} != TabPFN width "
+                f"Got {layer_tokens.shape[0]} layer tokens for "
+                f"{len(architecture.blocks)} TabPFN blocks."
+            )
+        if layer_tokens.shape[2] != architecture.embedding_dim:
+            raise ValueError(
+                f"Memory width {layer_tokens.shape[2]} != TabPFN width "
                 f"{architecture.embedding_dim}"
             )
 
-        def blend_memory(
-            _module: nn.Module, _inputs: tuple[Any, ...], output: Any
-        ) -> Any:
-            hidden = _block_hidden(output)
-            memory_vector = memory.to(
-                device=hidden.device, dtype=hidden.dtype
-            ).view(1, 1, 1, -1)
-            mixed_hidden = (1.0 - scale) * hidden + scale * memory_vector
-            return mixed_hidden, output[1]
+        for layer_index, block in enumerate(architecture.blocks):
+            token_for_layer = layer_tokens[layer_index]
 
-        for block in architecture.blocks:
-            handles.append(block.register_forward_hook(blend_memory))
+            def make_pre_hook(token: Tensor, index: int):
+                def insert_support_row(
+                    _module: nn.Module, inputs: tuple[Any, ...]
+                ) -> tuple[Any, ...]:
+                    if len(inputs) < 2:
+                        raise RuntimeError(
+                            "Unexpected TabPFN block call: expected hidden input "
+                            "and single_eval_pos."
+                        )
+                    hidden, wrapped = _hidden_from_block_input(inputs[0])
+                    original_eval_pos = int(inputs[1])
+                    previous_tokens = index if mode == "persistent" else 0
+                    insert_at = original_eval_pos + previous_tokens
+                    if not 0 <= insert_at <= hidden.shape[1]:
+                        raise RuntimeError(
+                            "Invalid support insertion position: "
+                            f"{insert_at} for {hidden.shape[1]} rows."
+                        )
+                    if hidden.shape[2:] != token.shape:
+                        raise ValueError(
+                            "Layer token shape does not match target hidden "
+                            f"feature-group layout: token={tuple(token.shape)}, "
+                            f"hidden={tuple(hidden.shape[2:])}. Ensure auxiliary "
+                            "and target tasks use the same feature schema and "
+                            "preprocessing seed."
+                        )
+
+                    row = (
+                        token.to(device=hidden.device, dtype=hidden.dtype)
+                        .mul(scale)
+                        .view(1, 1, *token.shape)
+                        .expand(hidden.shape[0], 1, -1, -1)
+                    )
+                    augmented = torch.cat(
+                        (hidden[:, :insert_at], row, hidden[:, insert_at:]),
+                        dim=1,
+                    )
+                    new_container = [augmented] if wrapped else augmented
+                    return (new_container, insert_at + 1, *inputs[2:])
+
+                return insert_support_row
+
+            handles.append(
+                block.register_forward_pre_hook(
+                    make_pre_hook(token_for_layer, layer_index)
+                )
+            )
+
+            if mode == "layer_local":
+                def remove_support_row(
+                    _module: nn.Module,
+                    inputs: tuple[Any, ...],
+                    output: Any,
+                ) -> Any:
+                    hidden = _block_hidden(output)
+                    remove_at = int(inputs[1]) - 1
+                    if not 0 <= remove_at < hidden.shape[1]:
+                        raise RuntimeError(
+                            "Invalid layer-local token removal position: "
+                            f"{remove_at} for {hidden.shape[1]} rows."
+                        )
+                    restored = torch.cat(
+                        (hidden[:, :remove_at], hidden[:, remove_at + 1 :]),
+                        dim=1,
+                    )
+                    return (restored, *output[1:])
+
+                handles.append(block.register_forward_hook(remove_support_row))
     return handles
-
 
 def predict_target(
     model: TabPFNRegressor,
     x_query: Tensor,
-    memory: Tensor | None,
+    layer_tokens: Tensor | None,
+    injection_mode: str,
     memory_scale: float,
 ) -> np.ndarray:
-    """Run the already-fitted frozen target model with optional token injection."""
+    """Run the frozen target model, optionally adding layer-wise support rows."""
     handles: list[Any] = []
     try:
-        if memory is not None:
-            handles = inject_memory_token(model, memory, memory_scale)
+        if layer_tokens is not None and memory_scale > 0:
+            handles = inject_layerwise_support_tokens(
+                model, layer_tokens, injection_mode, memory_scale
+            )
         prediction = model.predict(x_query.detach().cpu().numpy())
     finally:
         for handle in handles:
@@ -391,34 +514,39 @@ def evaluate_episode(
     )
     _freeze_fitted_models(target_model)
     baseline = predict_target(
-        target_model, x_query, None, args.memory_scale
+        target_model, x_query, None, args.memory_injection, args.memory_scale
     )
     metrics = {"baseline": metric_row(baseline, y_query)}
     audit: dict[str, Any] = {}
 
-    for flow_index, flow in enumerate(FLOW_NAMES):
+    for flow in FLOW_NAMES:
         tokens, extraction = [], []
-        for aux_index, (x_aux, y_aux) in enumerate(
-            zip(episode["x_aux"], episode["y_aux"][flow], strict=True)
+        for x_aux, y_aux in zip(
+            episode["x_aux"], episode["y_aux"][flow], strict=True
         ):
             support = args.auxiliary_support_rows
-            token, details = extract_feature_group_token(
-                make_regressor(device, seed + 100 + aux_index),
+            layer_tokens, details = extract_layerwise_tokens(
+                # Keep the feature-group ordering aligned with the target model.
+                make_regressor(device, seed),
                 x_aux[:support],
                 y_aux[:support],
                 x_aux[support:],
             )
-            tokens.append(token)
+            tokens.append(layer_tokens)
             extraction.append(details)
         token_stack = torch.stack(tokens)
         memory = token_stack.mean(dim=0)
         prediction = predict_target(
-            target_model, x_query, memory, args.memory_scale
+            target_model,
+            x_query,
+            memory,
+            args.memory_injection,
+            args.memory_scale,
         )
         metrics[flow] = metric_row(prediction, y_query)
         audit[flow] = {
-            "tokens": token_stack.detach().cpu(),
-            "pooled_token": memory.detach().cpu(),
+            "layer_tokens": token_stack.detach().cpu(),
+            "pooled_layer_tokens": memory.detach().cpu(),
             "extraction": extraction,
             "family_ids": episode["family_ids"][flow],
         }
@@ -509,8 +637,13 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "feature_group_readout": (
                 "mean over original rows and non-target feature groups"
             ),
-            "memory_injection": (
-                "mean auxiliary token added after every v2.5 transformer block"
+            "memory_injection": args.memory_injection,
+            "memory_injection_description": (
+                "one auxiliary meta-row per layer inserted into the support "
+                "sequence; persistent rows remain in later layers"
+                if args.memory_injection == "persistent"
+                else "one auxiliary meta-row inserted into the support sequence "
+                "for its layer only, then removed before the next layer"
             ),
         },
         "config": config,
@@ -538,7 +671,21 @@ def main() -> None:
     parser.add_argument("--noise-std", type=float, default=0.0)
     parser.add_argument("--interaction-probability", type=float, default=0.0)
     parser.add_argument("--support-range", type=float, default=1.0)
-    parser.add_argument("--memory-scale", type=float, default=1.0)
+    parser.add_argument(
+        "--memory-injection",
+        choices=("persistent", "layer_local"),
+        default="layer_local",
+        help=(
+            "persistent: retain each layer's meta-row in subsequent layers; "
+            "layer_local: remove each meta-row after its own layer"
+        ),
+    )
+    parser.add_argument(
+        "--memory-scale",
+        type=float,
+        default=1.0,
+        help="Multiplicative scale applied to each inserted support meta-row (>= 0).",
+    )
     parser.add_argument("--log-interval", type=int, default=1)
     parser.add_argument(
         "--output",
@@ -556,8 +703,8 @@ def main() -> None:
         not 0 <= rho <= 1 for rho in args.rho_values
     ):
         parser.error("--rho-values must be non-empty values in [0, 1]")
-    if not 0.0 <= args.memory_scale <= 1.0:
-        parser.error("--memory-scale must be in [0, 1]")
+    if args.memory_scale < 0:
+        parser.error("--memory-scale must be non-negative")
 
     payload = run(args)
     args.output.parent.mkdir(parents=True, exist_ok=True)
