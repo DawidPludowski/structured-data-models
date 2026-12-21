@@ -18,6 +18,7 @@ import numpy as np
 import torch
 from torch import Tensor, nn
 
+import tabpfn
 from tabpfn import TabPFNRegressor
 from tabpfn.constants import ModelVersion
 
@@ -479,7 +480,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "trainable_parameters": 0,
             "device": str(device),
             "torch_version": torch.__version__,
-            "tabpfn_version": getattr(__import__("tabpfn"), "__version__", "unknown"),
+            "tabpfn_version": getattr(tabpfn, "__version__", "unknown"),
             "python_version": platform.python_version(),
             "git_commit": _git_commit(),
             "elapsed_seconds": time.perf_counter() - started,
