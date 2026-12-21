@@ -9,7 +9,7 @@ For each auxiliary task, TabPFN-2.5 is fit on labelled support rows and run on t
 Meta-rows from multiple auxiliary datasets are averaged independently at each layer. The target model receives one meta-row at each transformer layer. The `--memory-injection` argument selects how those rows behave:
 
 - `persistent`: the layer-`l` meta-row is inserted at the support/query boundary before block `l` and remains in the hidden sequence for all later blocks. Later layers therefore see the representations of earlier meta-rows as part of support.
-- `layer_local`: the layer-`l` meta-row is inserted before block `l), participates in that block's support/query attention, and is removed from the sequence immediately after the block. Each layer sees only its own meta-row.
+- `layer_local`: the layer-`l` meta-row is inserted before block `l`, participates in that block's support/query attention, and is removed from the sequence immediately after the block. Each layer sees only its own meta-row.
 
 The tokens are inserted as actual support rows in TabPFN's internal `[batch, rows, feature_groups, embedding_dim]` representation, not blended into every cell. No model weights, projections, adapters, or optimizers are trained. The auxiliary and target models use the same preprocessing seed to keep feature-group order aligned.
 
@@ -64,7 +64,9 @@ uv run python examples/tabular/kumo_meta_icl/run_tabpfn_training_free.py \
   --memory-injection layer_local \
   --output runs/tabpfn_training_free_meta_icl/seed_0_layer_local.pt
 
-# Repeat with --memory-injection persistent to compare the alternative.
+# Repeat the same command with:
+#   --memory-injection persistent
+#   --output runs/tabpfn_training_free_meta_icl/seed_0_persistent.pt
 ```
 
 ## Steering diagnostic
