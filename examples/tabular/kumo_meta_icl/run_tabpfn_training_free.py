@@ -1,0 +1,553 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Training-free, TabPFN-2.5-only meta-ICL experiment."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import platform
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+from torch import Tensor, nn
+
+from tabpfn import TabPFNRegressor
+from tabpfn.constants import ModelVersion
+
+FAMILY_NAMES = {
+    0: "fourier",
+    1: "linear",
+    2: "tanh",
+    3: "polynomial",
+    4: "shifted_exponential",
+}
+TRAIN_FAMILIES = (0, 1, 2)
+HELD_OUT_FAMILIES = (3, 4)
+FLOW_NAMES = ("matched", "unrelated", "mixed", "shuffled")
+
+
+def sample_latents(
+    num_features: int, generator: torch.Generator, device: torch.device
+) -> dict[str, Tensor]:
+    """Sample coefficients and interaction weights for one synthetic task."""
+    return {
+        "coefficients": 0.6 * torch.randn(
+            num_features, generator=generator, device=device
+        ),
+        "intercept": 0.2 * torch.randn((), generator=generator, device=device),
+        "interaction_weights": 0.6 * torch.randn(
+            num_features, generator=generator, device=device
+        ),
+    }
+
+
+def mix_latents(
+    shared: dict[str, Tensor], private: dict[str, Tensor], rho: float
+) -> dict[str, Tensor]:
+    """Mix task parameters while preserving marginal variance."""
+    return {
+        key: math.sqrt(rho) * shared[key]
+        + math.sqrt(1.0 - rho) * private[key]
+        for key in shared
+    }
+
+
+def family_basis(x: Tensor, family: int) -> Tensor:
+    if family == 0:
+        return torch.sin(torch.pi * x) / torch.pi
+    if family == 1:
+        return x
+    if family == 2:
+        return torch.tanh(2.0 * x) / 2.0
+    if family == 3:
+        return x - 0.35 * x.pow(3)
+    return torch.exp(x) - 1.0
+
+
+def render_task(
+    x: Tensor,
+    family: int,
+    parameters: dict[str, Tensor],
+    noise_std: float,
+    interaction_probability: float,
+    generator: torch.Generator,
+) -> Tensor:
+    basis = family_basis(x, family)
+    y = (basis * parameters["coefficients"]).sum(dim=-1) / math.sqrt(
+        x.size(-1)
+    )
+    interaction_enabled = (
+        x.size(-1) > 1
+        and bool(
+            torch.rand((), generator=generator, device=x.device)
+            < interaction_probability
+        )
+    )
+    if interaction_enabled:
+        projected = (
+            x * parameters["interaction_weights"]
+        ).sum(dim=-1) / math.sqrt(x.size(-1))
+        y = torch.tanh(2.0 * projected) / 2.0
+    if family == 4:
+        y = y + 2.5
+    y = y + parameters["intercept"]
+    return y + noise_std * torch.randn(
+        y.shape, generator=generator, device=x.device
+    )
+
+
+def make_task(
+    family: int,
+    rows: int,
+    num_features: int,
+    noise_std: float,
+    interaction_probability: float,
+    support_range: float,
+    support_rows: int,
+    shared: dict[str, Tensor],
+    rho: float,
+    generator: torch.Generator,
+    device: torch.device,
+) -> tuple[Tensor, Tensor]:
+    x = -1.0 + 2.0 * torch.rand(
+        rows, num_features, generator=generator, device=device
+    )
+    x[:support_rows] = x[:support_rows] * support_range
+    parameters = mix_latents(
+        shared, sample_latents(num_features, generator, device), rho
+    )
+    return x, render_task(
+        x, family, parameters, noise_std, interaction_probability, generator
+    )
+
+
+def build_episode(
+    args: argparse.Namespace,
+    family: int,
+    rho: float,
+    seed: int,
+    device: torch.device,
+) -> dict[str, Any]:
+    """Build paired target and auxiliary tasks for all four conditions."""
+    generator = torch.Generator(device=device).manual_seed(seed)
+    shared = sample_latents(args.num_features, generator, device)
+    x_target, y_target = make_task(
+        family,
+        args.target_support + args.target_query,
+        args.num_features,
+        args.noise_std,
+        args.interaction_probability,
+        args.support_range,
+        args.target_support,
+        shared,
+        rho,
+        generator,
+        device,
+    )
+    auxiliary_x: list[Tensor] = []
+    auxiliary_y: dict[str, list[Tensor]] = {
+        flow: [] for flow in FLOW_NAMES
+    }
+    auxiliary_families: dict[str, list[int]] = {
+        flow: [] for flow in FLOW_NAMES
+    }
+
+    for index in range(args.auxiliary_datasets):
+        x = -1.0 + 2.0 * torch.rand(
+            args.auxiliary_rows,
+            args.num_features,
+            generator=generator,
+            device=device,
+        )
+        private = sample_latents(args.num_features, generator, device)
+        auxiliary_x.append(x)
+        unrelated = [
+            candidate for candidate in TRAIN_FAMILIES if candidate != family
+        ]
+        unrelated_family = unrelated[
+            int(torch.randint(len(unrelated), (), generator=generator, device=device))
+        ]
+        flow_families = {
+            "matched": family,
+            "unrelated": unrelated_family,
+            "mixed": family if index % 2 == 0 else unrelated_family,
+            "shuffled": family,
+        }
+        for flow, aux_family in flow_families.items():
+            task_rho = rho if aux_family == family else 0.0
+            parameters = mix_latents(shared, private, task_rho)
+            y = render_task(
+                x,
+                aux_family,
+                parameters,
+                args.noise_std,
+                args.interaction_probability,
+                generator,
+            )
+            if flow == "shuffled":
+                permutation = torch.randperm(
+                    args.auxiliary_rows, generator=generator, device=device
+                )
+                y = y[permutation]
+            auxiliary_y[flow].append(y)
+            auxiliary_families[flow].append(aux_family)
+
+    return {
+        "x_target": x_target,
+        "y_target": y_target,
+        "x_aux": auxiliary_x,
+        "y_aux": auxiliary_y,
+        "family_ids": auxiliary_families,
+    }
+
+
+def make_regressor(
+    device: torch.device, random_state: int
+) -> TabPFNRegressor:
+    """Load the v2.5 checkpoint explicitly; never resolve the latest default."""
+    return TabPFNRegressor.create_default_for_version(
+        ModelVersion.V2_5,
+        n_estimators=1,
+        device=str(device),
+        fit_mode="fit_preprocessors",
+        random_state=random_state,
+        enable_torch_compile=False,
+        show_progress_bar=False,
+    )
+
+
+def _block_hidden(output: Any) -> Tensor:
+    if not isinstance(output, tuple) or not isinstance(output[0], Tensor):
+        raise TypeError("Expected TabPFN-2.5 block output to be (hidden, cache).")
+    return output[0]
+
+
+def extract_feature_group_token(
+    model: TabPFNRegressor,
+    x_support: Tensor,
+    y_support: Tensor,
+    x_query: Tensor,
+) -> tuple[Tensor, dict[str, Any]]:
+    """Capture final v2.5 feature-group states and apply the paper mean readout."""
+    architecture = model.models_[0]
+    captured: list[Tensor] = []
+
+    def capture(
+        _module: nn.Module, _inputs: tuple[Any, ...], output: Any
+    ) -> None:
+        captured.append(_block_hidden(output).detach())
+
+    handle = architecture.blocks[-1].register_forward_hook(capture)
+    try:
+        model.fit(
+            x_support.detach().cpu().numpy(),
+            y_support.detach().cpu().numpy(),
+        )
+        model.predict(x_query.detach().cpu().numpy())
+    finally:
+        handle.remove()
+
+    if len(captured) != 1:
+        raise RuntimeError(
+            f"Expected one v2.5 final-block pass, captured {len(captured)}."
+        )
+    hidden = captured[0]
+    if hidden.ndim != 4:
+        raise RuntimeError(
+            f"Expected [batch, rows, columns, width], got {tuple(hidden.shape)}"
+        )
+    thinking_rows = architecture.add_thinking_rows.num_thinking_rows
+    feature_groups = math.ceil(
+        x_support.shape[1] / architecture.features_per_group
+    )
+    feature_states = hidden[:, thinking_rows:, :feature_groups, :]
+    token = feature_states.mean(dim=(0, 1, 2)).detach()
+    return token, {
+        "hidden_shape": list(hidden.shape),
+        "thinking_rows": thinking_rows,
+        "feature_groups": feature_groups,
+        "embedding_dim": int(token.numel()),
+        "feature_state_shape": list(feature_states.shape),
+        "token_norm": float(token.norm().cpu()),
+    }
+
+
+def inject_memory_token(
+    model: TabPFNRegressor, memory: Tensor, scale: float
+) -> list[Any]:
+    """Add the same-space memory vector after every transformer block."""
+    handles = []
+    for architecture in model.models_:
+        if memory.numel() != architecture.embedding_dim:
+            raise ValueError(
+                f"Memory width {memory.numel()} != TabPFN width "
+                f"{architecture.embedding_dim}"
+            )
+
+        def add_memory(
+            _module: nn.Module, _inputs: tuple[Any, ...], output: Any
+        ) -> Any:
+            hidden = _block_hidden(output)
+            delta = (
+                memory.to(device=hidden.device, dtype=hidden.dtype)
+                .view(1, 1, 1, -1)
+                * scale
+            )
+            return hidden + delta, output[1]
+
+        for block in architecture.blocks:
+            handles.append(block.register_forward_hook(add_memory))
+    return handles
+
+
+def predict_target(
+    x_support: Tensor,
+    y_support: Tensor,
+    x_query: Tensor,
+    device: torch.device,
+    seed: int,
+    memory: Tensor | None,
+    memory_scale: float,
+) -> np.ndarray:
+    """Run the same frozen TabPFN-2.5 predictor with optional token injection."""
+    model = make_regressor(device, seed)
+    model.fit(
+        x_support.detach().cpu().numpy(),
+        y_support.detach().cpu().numpy(),
+    )
+    handles: list[Any] = []
+    try:
+        if memory is not None:
+            handles = inject_memory_token(model, memory, memory_scale)
+        prediction = model.predict(x_query.detach().cpu().numpy())
+    finally:
+        for handle in handles:
+            handle.remove()
+    return np.asarray(prediction, dtype=np.float64).reshape(-1)
+
+
+def metric_row(prediction: np.ndarray, target: Tensor) -> dict[str, float]:
+    error = prediction.reshape(-1) - target.detach().cpu().numpy().reshape(-1)
+    return {
+        "rmse": float(np.sqrt(np.mean(error**2))),
+        "mae": float(np.mean(np.abs(error))),
+        "bias": float(np.mean(error)),
+    }
+
+
+def evaluate_episode(
+    episode: dict[str, Any],
+    args: argparse.Namespace,
+    device: torch.device,
+    seed: int,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    x_target = episode["x_target"]
+    y_target = episode["y_target"]
+    x_support = x_target[: args.target_support]
+    y_support = y_target[: args.target_support]
+    x_query = x_target[args.target_support :]
+    y_query = y_target[args.target_support :]
+
+    baseline = predict_target(
+        x_support, y_support, x_query, device, seed, None, args.memory_scale
+    )
+    metrics = {"baseline": metric_row(baseline, y_query)}
+    audit: dict[str, Any] = {}
+
+    for flow_index, flow in enumerate(FLOW_NAMES):
+        tokens, extraction = [], []
+        for aux_index, (x_aux, y_aux) in enumerate(
+            zip(episode["x_aux"], episode["y_aux"][flow], strict=True)
+        ):
+            support = args.auxiliary_support_rows
+            token, details = extract_feature_group_token(
+                make_regressor(device, seed + 100 + aux_index),
+                x_aux[:support],
+                y_aux[:support],
+                x_aux[support:],
+            )
+            tokens.append(token)
+            extraction.append(details)
+        token_stack = torch.stack(tokens)
+        memory = token_stack.mean(dim=0)
+        prediction = predict_target(
+            x_support,
+            y_support,
+            x_query,
+            device,
+            seed,
+            memory,
+            args.memory_scale,
+        )
+        metrics[flow] = metric_row(prediction, y_query)
+        audit[flow] = {
+            "tokens": token_stack.detach().cpu(),
+            "pooled_token": memory.detach().cpu(),
+            "extraction": extraction,
+            "family_ids": episode["family_ids"][flow],
+        }
+    return metrics, audit
+
+
+def _git_commit() -> str | None:
+    try:
+        return subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def run(args: argparse.Namespace) -> dict[str, Any]:
+    device = torch.device(args.device)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA requested but unavailable.")
+    started = time.perf_counter()
+    task_families = (*TRAIN_FAMILIES, *HELD_OUT_FAMILIES)
+    results: dict[str, Any] = {}
+    audits: dict[str, Any] = {}
+    total = len(task_families) * len(args.rho_values) * args.episodes
+    completed = 0
+
+    for family_index, family in enumerate(task_families):
+        for rho_index, rho in enumerate(args.rho_values):
+            key = f"{FAMILY_NAMES[family]}__rho_{rho:g}"
+            per_condition = {name: [] for name in ("baseline", *FLOW_NAMES)}
+            family_audit = []
+            for episode_index in range(args.episodes):
+                episode_seed = (
+                    args.seed
+                    + family_index * 100_000
+                    + rho_index * 10_000
+                    + episode_index * 100
+                )
+                episode = build_episode(
+                    args, family, float(rho), episode_seed, device
+                )
+                metric, audit = evaluate_episode(
+                    episode, args, device, episode_seed
+                )
+                for name, value in metric.items():
+                    per_condition[name].append(value)
+                family_audit.append(audit)
+                completed += 1
+                if completed % args.log_interval == 0 or completed == total:
+                    print(
+                        f"[{completed}/{total}] {key}: "
+                        f"baseline RMSE={metric['baseline']['rmse']:.4f}, "
+                        f"matched RMSE={metric['matched']['rmse']:.4f}",
+                        flush=True,
+                    )
+            results[key] = {
+                condition: {
+                    name: float(np.mean([row[name] for row in rows]))
+                    for name in ("rmse", "mae", "bias")
+                }
+                | {"episode_values": rows}
+                for condition, rows in per_condition.items()
+            }
+            audits[key] = family_audit
+
+    return {
+        "metadata": {
+            "model": "TabPFN-2.5 regression",
+            "model_version": ModelVersion.V2_5.value,
+            "n_estimators": 1,
+            "training_free": True,
+            "trainable_parameters": 0,
+            "device": str(device),
+            "torch_version": torch.__version__,
+            "python_version": platform.python_version(),
+            "git_commit": _git_commit(),
+            "elapsed_seconds": time.perf_counter() - started,
+            "feature_group_readout": (
+                "mean over original rows and non-target feature groups"
+            ),
+            "memory_injection": (
+                "mean auxiliary token added after every v2.5 transformer block"
+            ),
+        },
+        "config": vars(args) | {"rho_values": list(args.rho_values)},
+        "results": results,
+        "memory_audit": audits,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--device", default="cuda" if torch.cuda.is_available() else "cpu"
+    )
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--episodes", type=int, default=2)
+    parser.add_argument("--num-features", type=int, default=1)
+    parser.add_argument("--target-support", type=int, default=16)
+    parser.add_argument("--target-query", type=int, default=16)
+    parser.add_argument("--auxiliary-datasets", type=int, default=2)
+    parser.add_argument("--auxiliary-rows", type=int, default=32)
+    parser.add_argument("--auxiliary-support-rows", type=int, default=16)
+    parser.add_argument(
+        "--rho-values", nargs="+", type=float, default=(0.0, 0.5, 1.0)
+    )
+    parser.add_argument("--noise-std", type=float, default=0.0)
+    parser.add_argument("--interaction-probability", type=float, default=0.0)
+    parser.add_argument("--support-range", type=float, default=1.0)
+    parser.add_argument("--memory-scale", type=float, default=1.0)
+    parser.add_argument("--log-interval", type=int, default=1)
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=Path("runs/tabpfn_training_free_meta_icl/results.pt"),
+    )
+    args = parser.parse_args()
+    if args.episodes < 1 or args.num_features < 1:
+        parser.error("--episodes and --num-features must be positive")
+    if args.target_support < 2 or args.target_query < 1:
+        parser.error("Require target-support >= 2 and target-query >= 1")
+    if not 2 <= args.auxiliary_support_rows < args.auxiliary_rows:
+        parser.error("Require 2 <= auxiliary-support-rows < auxiliary-rows")
+    if not args.rho_values or any(
+        not 0 <= rho <= 1 for rho in args.rho_values
+    ):
+        parser.error("--rho-values must be non-empty values in [0, 1]")
+    if args.memory_scale < 0:
+        parser.error("--memory-scale must be non-negative")
+
+    payload = run(args)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(payload, args.output)
+    summary = {
+        "metadata": payload["metadata"],
+        "config": payload["config"],
+        "results": {
+            key: {
+                condition: {
+                    metric: value
+                    for metric, value in metrics.items()
+                    if metric != "episode_values"
+                }
+                for condition, metrics in conditions.items()
+            }
+            for key, conditions in payload["results"].items()
+        },
+    }
+    args.output.with_suffix(".json").write_text(
+        json.dumps(summary, indent=2)
+    )
+    print(f"Saved result tensors to {args.output}")
+    print(f"Saved summary to {args.output.with_suffix('.json')}")
+
+
+if __name__ == "__main__":
+    main()
