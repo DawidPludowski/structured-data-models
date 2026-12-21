@@ -364,11 +364,13 @@ def inject_layerwise_support_tokens(
     layer_tokens: Tensor,
     mode: str,
     scale: float,
+    last_n_layers: int | None,
 ) -> list[Any]:
     """Insert one auxiliary meta-row per layer into the target support sequence.
 
     Persistent mode retains each inserted row in later layers. Layer-local mode
     removes the row after its own block, so it only participates in that layer.
+    If last_n_layers is set, insertion is restricted to the final N ICL blocks.
     """
     if mode not in {"persistent", "layer_local"}:
         raise ValueError(f"Unsupported memory injection mode: {mode}")
@@ -382,7 +384,16 @@ def inject_layerwise_support_tokens(
 
     handles: list[Any] = []
     for architecture in model.models_:
-        if layer_tokens.shape[0] != len(architecture.blocks):
+        num_layers = len(architecture.blocks)
+        if last_n_layers is not None and not 1 <= last_n_layers <= num_layers:
+            raise ValueError(
+                f"--memory-last-icl-layers must be in [1, {num_layers}], "
+                f"got {last_n_layers}"
+            )
+        first_injected_layer = (
+            0 if last_n_layers is None else num_layers - last_n_layers
+        )
+        if layer_tokens.shape[0] != num_layers:
             raise ValueError(
                 f"Got {layer_tokens.shape[0]} layer tokens for "
                 f"{len(architecture.blocks)} TabPFN blocks."
@@ -394,6 +405,8 @@ def inject_layerwise_support_tokens(
             )
 
         for layer_index, block in enumerate(architecture.blocks):
+            if layer_index < first_injected_layer:
+                continue
             token_for_layer = layer_tokens[layer_index]
 
             def make_pre_hook(token: Tensor, index: int):
@@ -407,7 +420,11 @@ def inject_layerwise_support_tokens(
                         )
                     hidden, wrapped = _hidden_from_block_input(inputs[0])
                     original_eval_pos = int(inputs[1])
-                    previous_tokens = index if mode == "persistent" else 0
+                    previous_tokens = (
+                        index - first_injected_layer
+                        if mode == "persistent"
+                        else 0
+                    )
                     insert_at = original_eval_pos + previous_tokens
                     if not 0 <= insert_at <= hidden.shape[1]:
                         raise RuntimeError(
@@ -473,13 +490,18 @@ def predict_target(
     layer_tokens: Tensor | None,
     injection_mode: str,
     memory_scale: float,
+    memory_last_icl_layers: int | None,
 ) -> np.ndarray:
     """Run the frozen target model, optionally adding layer-wise support rows."""
     handles: list[Any] = []
     try:
         if layer_tokens is not None and memory_scale > 0:
             handles = inject_layerwise_support_tokens(
-                model, layer_tokens, injection_mode, memory_scale
+                model,
+                layer_tokens,
+                injection_mode,
+                memory_scale,
+                memory_last_icl_layers,
             )
         prediction = model.predict(x_query.detach().cpu().numpy())
     finally:
@@ -517,7 +539,12 @@ def evaluate_episode(
     )
     _freeze_fitted_models(target_model)
     baseline = predict_target(
-        target_model, x_query, None, args.memory_injection, args.memory_scale
+        target_model,
+        x_query,
+        None,
+        args.memory_injection,
+        args.memory_scale,
+        args.memory_last_icl_layers,
     )
     metrics = {"baseline": metric_row(baseline, y_query)}
     audit: dict[str, Any] = {}
@@ -545,6 +572,7 @@ def evaluate_episode(
             memory,
             args.memory_injection,
             args.memory_scale,
+            args.memory_last_icl_layers,
         )
         metrics[flow] = metric_row(prediction, y_query)
         audit[flow] = {
@@ -642,6 +670,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 "including the target cell"
             ),
             "memory_injection": args.memory_injection,
+            "memory_last_icl_layers": args.memory_last_icl_layers,
             "memory_injection_description": (
                 "one auxiliary meta-row per layer inserted into the support "
                 "sequence; persistent rows remain in later layers"
@@ -685,6 +714,15 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--memory-last-icl-layers",
+        type=int,
+        default=None,
+        help=(
+            "Insert meta-tokens only in the final N ICL transformer blocks; "
+            "default: all blocks"
+        ),
+    )
+    parser.add_argument(
         "--memory-scale",
         type=float,
         default=1.0,
@@ -709,6 +747,11 @@ def main() -> None:
         parser.error("--rho-values must be non-empty values in [0, 1]")
     if args.memory_scale < 0:
         parser.error("--memory-scale must be non-negative")
+    if (
+        args.memory_last_icl_layers is not None
+        and args.memory_last_icl_layers < 1
+    ):
+        parser.error("--memory-last-icl-layers must be >= 1")
 
     payload = run(args)
     args.output.parent.mkdir(parents=True, exist_ok=True)
