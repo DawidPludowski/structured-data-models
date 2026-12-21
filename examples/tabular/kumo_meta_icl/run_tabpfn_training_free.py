@@ -237,11 +237,22 @@ def make_regressor(
         enable_torch_compile=False,
         show_progress_bar=False,
     )
+    # TabPFN initializes its model members lazily during fit().  Do not
+    # access model.models_ here: it does not exist until the first fit call.
+    return model
+
+
+def _freeze_fitted_models(model: TabPFNRegressor) -> None:
+    """Freeze model members after fit() has initialized models_."""
+    if not hasattr(model, "models_"):
+        raise RuntimeError(
+            "TabPFN model members are not initialized. Call fit() before "
+            "freezing or accessing model.models_."
+        )
     for architecture in model.models_:
         architecture.eval()
         for parameter in architecture.parameters():
             parameter.requires_grad_(False)
-    return model
 
 
 def _block_hidden(output: Any) -> Tensor:
@@ -257,6 +268,13 @@ def extract_feature_group_token(
     x_query: Tensor,
 ) -> tuple[Tensor, dict[str, Any]]:
     """Capture final v2.5 feature-group states and apply the paper mean readout."""
+    # fit() loads/initializes the selected v2.5 architecture and stores it in
+    # model.models_.  The hook must be attached only after this call.
+    model.fit(
+        x_support.detach().cpu().numpy(),
+        y_support.detach().cpu().numpy(),
+    )
+    _freeze_fitted_models(model)
     architecture = model.models_[0]
     captured: list[Tensor] = []
 
@@ -267,10 +285,6 @@ def extract_feature_group_token(
 
     handle = architecture.blocks[-1].register_forward_hook(capture)
     try:
-        model.fit(
-            x_support.detach().cpu().numpy(),
-            y_support.detach().cpu().numpy(),
-        )
         model.predict(x_query.detach().cpu().numpy())
     finally:
         handle.remove()
@@ -373,6 +387,7 @@ def evaluate_episode(
         x_support.detach().cpu().numpy(),
         y_support.detach().cpu().numpy(),
     )
+    _freeze_fitted_models(target_model)
     baseline = predict_target(
         target_model, x_query, None, args.memory_scale
     )
