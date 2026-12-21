@@ -638,7 +638,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "git_commit": _git_commit(),
             "elapsed_seconds": time.perf_counter() - started,
             "feature_group_readout": (
-                "mean over original rows and non-target feature groups"
+                "mean over auxiliary support rows, retaining all feature groups "
+                "including the target cell"
             ),
             "memory_injection": args.memory_injection,
             "memory_injection_description": (
