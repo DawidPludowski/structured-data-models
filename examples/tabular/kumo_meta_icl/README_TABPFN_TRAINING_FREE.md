@@ -4,7 +4,7 @@ This experiment tests whether frozen TabPFN-2.5 can provide dataset-level contex
 
 ## Method
 
-For each auxiliary task, TabPFN-2.5 is fit on labelled support rows and run on the remaining query features. A forward hook captures the hidden state after **every** transformer block. At each layer, only the original auxiliary support rows are pooled; thinking rows and query rows are excluded. The feature-group axis is preserved, including the target cell, so each layer produces a support meta-row with shape `[feature_groups, embedding_dim]`.
+For each auxiliary task, TabPFN-2.5 is fit on labelled support rows and run on the remaining query features. A forward pre-hook captures the hidden state entering **every** transformer block. At each layer, only the original auxiliary support rows are pooled; thinking rows and query rows are excluded. The feature-group axis is preserved, including the target cell, so each layer produces a support meta-row with shape `[feature_groups, embedding_dim]`.
 
 Meta-rows from multiple auxiliary datasets are averaged independently at each layer. The target model receives one meta-row at each transformer layer. The `--memory-injection` argument selects how those rows behave:
 
