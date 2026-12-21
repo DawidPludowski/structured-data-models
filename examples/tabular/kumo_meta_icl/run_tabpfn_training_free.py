@@ -227,7 +227,7 @@ def make_regressor(
     device: torch.device, random_state: int
 ) -> TabPFNRegressor:
     """Load the v2.5 checkpoint explicitly; never resolve the latest default."""
-    return TabPFNRegressor.create_default_for_version(
+    model = TabPFNRegressor.create_default_for_version(
         ModelVersion.V2_5,
         n_estimators=1,
         device=str(device),
@@ -236,6 +236,11 @@ def make_regressor(
         enable_torch_compile=False,
         show_progress_bar=False,
     )
+    for architecture in model.models_:
+        architecture.eval()
+        for parameter in architecture.parameters():
+            parameter.requires_grad_(False)
+    return model
 
 
 def _block_hidden(output: Any) -> Tensor:
@@ -474,6 +479,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "trainable_parameters": 0,
             "device": str(device),
             "torch_version": torch.__version__,
+            "tabpfn_version": getattr(__import__("tabpfn"), "__version__", "unknown"),
             "python_version": platform.python_version(),
             "git_commit": _git_commit(),
             "elapsed_seconds": time.perf_counter() - started,
