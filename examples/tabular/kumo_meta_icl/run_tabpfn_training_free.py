@@ -317,7 +317,10 @@ def extract_feature_group_token(
 def inject_memory_token(
     model: TabPFNRegressor, memory: Tensor, scale: float
 ) -> list[Any]:
-    """Add the same-space memory vector after every transformer block."""
+    """Blend the same-space memory vector into every block's hidden states."""
+    if not 0.0 <= scale <= 1.0:
+        raise ValueError(f"Memory mixing coefficient must be in [0, 1], got {scale}")
+
     handles = []
     for architecture in model.models_:
         if memory.numel() != architecture.embedding_dim:
@@ -326,19 +329,18 @@ def inject_memory_token(
                 f"{architecture.embedding_dim}"
             )
 
-        def add_memory(
+        def blend_memory(
             _module: nn.Module, _inputs: tuple[Any, ...], output: Any
         ) -> Any:
             hidden = _block_hidden(output)
-            delta = (
-                memory.to(device=hidden.device, dtype=hidden.dtype)
-                .view(1, 1, 1, -1)
-                * scale
-            )
-            return hidden + delta, output[1]
+            memory_vector = memory.to(
+                device=hidden.device, dtype=hidden.dtype
+            ).view(1, 1, 1, -1)
+            mixed_hidden = (1.0 - scale) * hidden + scale * memory_vector
+            return mixed_hidden, output[1]
 
         for block in architecture.blocks:
-            handles.append(block.register_forward_hook(add_memory))
+            handles.append(block.register_forward_hook(blend_memory))
     return handles
 
 
@@ -554,8 +556,8 @@ def main() -> None:
         not 0 <= rho <= 1 for rho in args.rho_values
     ):
         parser.error("--rho-values must be non-empty values in [0, 1]")
-    if args.memory_scale < 0:
-        parser.error("--memory-scale must be non-negative")
+    if not 0.0 <= args.memory_scale <= 1.0:
+        parser.error("--memory-scale must be in [0, 1]")
 
     payload = run(args)
     args.output.parent.mkdir(parents=True, exist_ok=True)
