@@ -466,6 +466,7 @@ def inject_layerwise_support_tokens(
                 handles.append(block.register_forward_hook(remove_support_row))
     return handles
 
+
 def predict_target(
     model: TabPFNRegressor,
     x_query: Tensor,
