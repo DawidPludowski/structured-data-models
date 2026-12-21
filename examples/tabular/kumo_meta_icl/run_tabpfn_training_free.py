@@ -281,9 +281,11 @@ def extract_layerwise_tokens(
 
     def make_capture(layer_index: int):
         def capture(
-            _module: nn.Module, _inputs: tuple[Any, ...], output: Any
+            _module: nn.Module, inputs: tuple[Any, ...]
         ) -> None:
-            hidden = _block_hidden(output)
+            # Capture the state entering this block, matching the point at which
+            # the corresponding auxiliary token is inserted in the target block.
+            hidden, _wrapped = _hidden_from_block_input(inputs[0])
             if hidden.ndim != 4:
                 raise RuntimeError(
                     "Expected [batch, rows, feature-groups, width], "
@@ -305,7 +307,7 @@ def extract_layerwise_tokens(
         return capture
 
     handles = [
-        block.register_forward_hook(make_capture(layer_index))
+        block.register_forward_pre_hook(make_capture(layer_index))
         for layer_index, block in enumerate(architecture.blocks)
     ]
     try:
