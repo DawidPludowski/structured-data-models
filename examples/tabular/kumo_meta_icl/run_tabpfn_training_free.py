@@ -164,6 +164,7 @@ def build_episode(
     auxiliary_families: dict[str, list[int]] = {
         flow: [] for flow in FLOW_NAMES
     }
+    matched_auxiliary_parameters: list[dict[str, Tensor]] = []
 
     for index in range(args.auxiliary_datasets):
         x = -1.0 + 2.0 * torch.rand(
@@ -173,6 +174,9 @@ def build_episode(
             device=device,
         )
         private = sample_latents(args.num_features, generator, device)
+        matched_auxiliary_parameters.append(
+            mix_latents(shared, private, rho)
+        )
         auxiliary_x.append(x)
         unrelated = [
             candidate for candidate in TRAIN_FAMILIES if candidate != family
@@ -187,8 +191,11 @@ def build_episode(
             "shuffled": family,
         }
         for flow, aux_family in flow_families.items():
-            task_rho = rho if aux_family == family else 0.0
-            parameters = mix_latents(shared, private, task_rho)
+            if flow == "matched" or flow == "shuffled":
+                parameters = matched_auxiliary_parameters[-1]
+            else:
+                task_rho = rho if aux_family == family else 0.0
+                parameters = mix_latents(shared, private, task_rho)
             y = render_task(
                 x,
                 aux_family,
@@ -200,8 +207,8 @@ def build_episode(
             auxiliary_y[flow].append(y)
             auxiliary_families[flow].append(aux_family)
 
-        # The shuffled negative control uses the matched labels with a
-        # row-wise permutation; it does not regenerate another task.
+        # Make shuffled condition a strict row-label permutation of matched,
+        # without an additional draw of function parameters or observation noise.
         permutation = torch.randperm(
             args.auxiliary_rows, generator=generator, device=device
         )
