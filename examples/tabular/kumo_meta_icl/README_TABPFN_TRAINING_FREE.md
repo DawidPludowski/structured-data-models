@@ -4,9 +4,14 @@ This experiment tests whether frozen TabPFN-2.5 can provide dataset-level contex
 
 ## Method
 
-For each auxiliary task, TabPFN-2.5 is fit on the labelled support rows and run on the unlabelled query features. A forward hook captures the final `TabPFNV2p5.blocks[-1]` hidden tensor. Thinking rows and the target column are excluded; the original row and actual feature-group axes are mean-pooled to one dataset vector, following the paper's training-free mean readout.
+For each auxiliary task, TabPFN-2.5 is fit on labelled support rows and run on the remaining query features. A forward hook captures the hidden state after **every** transformer block. At each layer, only the original auxiliary support rows are pooled; thinking rows and query rows are excluded. The feature-group axis is preserved, including the target cell, so each layer produces a support meta-row with shape `[feature_groups, embedding_dim]`.
 
-Auxiliary vectors are averaged into one episode-level memory token. For target prediction, the same TabPFN-2.5 checkpoint is fit on target support and run on target query features. The token is added to each cell state after every TabPFN-2.5 transformer block. It is already in the model's embedding space: no learned or fixed-width projection is used.
+Meta-rows from multiple auxiliary datasets are averaged independently at each layer. The target model receives one meta-row at each transformer layer. The `--memory-injection` argument selects how those rows behave:
+
+- `persistent`: the layer-`l` meta-row is inserted at the support/query boundary before block `l` and remains in the hidden sequence for all later blocks. Later layers therefore see the representations of earlier meta-rows as part of support.
+- `layer_local`: the layer-`l` meta-row is inserted before block `l), participates in that block's support/query attention, and is removed from the sequence immediately after the block. Each layer sees only its own meta-row.
+
+The tokens are inserted as actual support rows in TabPFN's internal `[batch, rows, feature_groups, embedding_dim]` representation, not blended into every cell. No model weights, projections, adapters, or optimizers are trained. The auxiliary and target models use the same preprocessing seed to keep feature-group order aligned.
 
 ## Conditions
 
@@ -29,12 +34,23 @@ uv pip install 'tabpfn==10.5.0'
 Smoke test:
 
 ```bash
+# Layer-local: each token is visible to one transformer layer only.
 uv run python examples/tabular/kumo_meta_icl/run_tabpfn_training_free.py \
   --device cuda --episodes 1 --rho-values 0 1 \
   --target-support 8 --target-query 8 \
   --auxiliary-datasets 2 --auxiliary-rows 16 \
   --auxiliary-support-rows 8 \
-  --output runs/tabpfn_training_free_meta_icl/smoke.pt
+  --memory-injection layer_local \
+  --output runs/tabpfn_training_free_meta_icl/smoke_layer_local.pt
+
+# Persistent: each inserted token remains in the support stream in later layers.
+uv run python examples/tabular/kumo_meta_icl/run_tabpfn_training_free.py \
+  --device cuda --episodes 1 --rho-values 0 1 \
+  --target-support 8 --target-query 8 \
+  --auxiliary-datasets 2 --auxiliary-rows 16 \
+  --auxiliary-support-rows 8 \
+  --memory-injection persistent \
+  --output runs/tabpfn_training_free_meta_icl/smoke_persistent.pt
 ```
 
 Focused run:
@@ -45,7 +61,10 @@ uv run python examples/tabular/kumo_meta_icl/run_tabpfn_training_free.py \
   --target-support 32 --target-query 64 \
   --auxiliary-datasets 4 --auxiliary-rows 80 \
   --auxiliary-support-rows 64 \
-  --output runs/tabpfn_training_free_meta_icl/seed_0.pt
+  --memory-injection layer_local \
+  --output runs/tabpfn_training_free_meta_icl/seed_0_layer_local.pt
+
+# Repeat with --memory-injection persistent to compare the alternative.
 ```
 
 ## Steering diagnostic
@@ -54,6 +73,7 @@ The steering script and notebook are a separate oracle controllability diagnosti
 
 ## Implementation caveats
 
-- The public `get_embeddings()` API returns row-level embeddings, not the per-feature-group tensor required by this readout. The example uses a hook on the version-pinned v2.5 architecture.
-- The initial experiment uses numerical data without constant or padded columns. Extend feature-group masking before using wide, categorical, padded or real datasets.
-- This prototype depends on TabPFN 10.5.0 architecture internals. Inspect the hidden-shape and token-norm audit from the smoke test before larger runs.
+- This prototype depends on TabPFN 10.5.0 architecture internals and its non-KV-cache `fit_preprocessors` inference path. The support-row hooks rely on the v2.5 block input being a full support+query hidden sequence.
+- Auxiliary and target tasks must have the same feature schema and feature-group layout. The runner uses the same preprocessing random state within an episode to align feature-group ordering.
+- The initial experiment uses numerical data without constant or padded columns. Extend feature-group masking and schema alignment before using wide, categorical, padded or real datasets.
+- Inspect the per-layer token shapes and norms in the audit after the smoke test. Run both injection modes with matched seeds and otherwise identical settings.
