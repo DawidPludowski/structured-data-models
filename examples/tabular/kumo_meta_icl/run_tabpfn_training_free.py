@@ -486,6 +486,11 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             }
             audits[key] = family_audit
 
+    config = vars(args) | {
+        "rho_values": list(args.rho_values),
+        # argparse stores --output as pathlib.Path; keep result metadata JSON-safe.
+        "output": str(args.output),
+    }
     return {
         "metadata": {
             "model": "TabPFN-2.5 regression",
@@ -506,7 +511,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 "mean auxiliary token added after every v2.5 transformer block"
             ),
         },
-        "config": vars(args) | {"rho_values": list(args.rho_values)},
+        "config": config,
         "results": results,
         "memory_audit": audits,
     }
